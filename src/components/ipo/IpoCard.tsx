@@ -11,16 +11,20 @@ import {
   ClipboardList,
   RotateCcw,
   BarChart2,
+  Bookmark,
 } from 'lucide-react';
+import { formatPriceReturn, lastPreListingGmp } from '@/lib/ipo-prices';
 import { IpoItem, IpoAction } from '@/types/ipo';
 import { cn, formatCardDateRange, formatTimelineDate } from '@/lib/utils';
 
 interface IpoCardProps {
   ipo: IpoItem;
   isListedView?: boolean;
+  saved?: boolean;
+  onToggleSave?: () => void;
 }
 
-export function IpoCard({ ipo, isListedView }: IpoCardProps) {
+export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps) {
   const [isDatesExpanded, setIsDatesExpanded] = useState<boolean>(false);
   const [imageError, setImageError] = useState<boolean>(false);
 
@@ -44,6 +48,12 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
         label: 'LISTED',
         classes:
           'bg-blue-50 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800/40',
+      };
+    }
+    if (ipo.feedStage === 'CLOSED' || ipo.feedStage === 'PAST') {
+      return {
+        label: ipo.feedStage === 'PAST' ? 'LISTED' : 'Closed',
+        classes: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700',
       };
     }
     switch (action) {
@@ -98,17 +108,16 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
   };
 
   // Final / Last Recorded Real GMP
+  const lastGmp = lastPreListingGmp(ipo);
   const formatLastGmp = () => {
-    const amount = ipo.listing?.finalGmp != null ? ipo.listing.finalGmp : gmpAmount;
-    if (amount == null) return '—';
-    const sign = gmpPercent != null && gmpPercent > 0 ? '+' : '';
-    const pctStr = gmpPercent != null ? ` (${sign}${gmpPercent.toFixed(1)}%)` : '';
-    return `₹${amount}${pctStr}`;
+    if (lastGmp.amount == null) return '—';
+    const percentage = lastGmp.percentage;
+    return `₹${lastGmp.amount}${percentage != null ? ` (${percentage > 0 ? '+' : ''}${percentage.toFixed(1)}%)` : ''}`;
   };
 
   // Overall Subscription: Strictly real subscription total, never invented
   const formatOverallSubscription = () => {
-    if (ipo.subscription?.total != null && !isNaN(ipo.subscription.total) && ipo.subscription.total > 0) {
+    if (ipo.subscription?.total != null && !isNaN(ipo.subscription.total) && ipo.subscription.total >= 0) {
       return `${ipo.subscription.total}x`;
     }
     return '—';
@@ -122,43 +131,9 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
     return '—';
   };
 
-  // Listing stats for listed view
-  const formatListingPriceWithGain = () => {
-    const listing = ipo.listing?.listingPrice;
-    const issue = ipo.listing?.issuePrice || ipo.issuePrice;
-    if (listing != null && listing > 0) {
-      if (issue != null && issue > 0) {
-        const gainPct = ((listing - issue) / issue) * 100;
-        const sign = gainPct >= 0 ? '+' : '';
-        return {
-          text: `₹${listing.toFixed(1)} (${sign}${gainPct.toFixed(1)}%)`,
-          isPositive: gainPct >= 0,
-        };
-      }
-      return { text: `₹${listing.toFixed(1)}`, isPositive: true };
-    }
-    return { text: '—', isPositive: false };
-  };
-
-  const formatCurrentPriceWithGain = () => {
-    const ltp = ipo.marketQuote?.ltp;
-    const listing = ipo.listing?.listingPrice;
-    if (ltp != null && ltp > 0) {
-      if (listing != null && listing > 0) {
-        const gainPct = ((ltp - listing) / listing) * 100;
-        const sign = gainPct >= 0 ? '+' : '';
-        return {
-          text: `₹${ltp.toFixed(1)} (${sign}${gainPct.toFixed(1)}%)`,
-          isPositive: gainPct >= 0,
-        };
-      }
-      return { text: `₹${ltp.toFixed(1)}`, isPositive: true };
-    }
-    return { text: '—', isPositive: false };
-  };
-
-  const listingData = formatListingPriceWithGain();
-  const currentData = formatCurrentPriceWithGain();
+  const issuePrice = ipo.listing?.issuePrice ?? ipo.issuePrice;
+  const listingData = formatPriceReturn(ipo.listing?.listingPrice, issuePrice);
+  const currentData = formatPriceReturn(ipo.marketQuote?.ltp, issuePrice);
 
   // Timeline events: Strictly Open, Close, Allotment, Refund, Listing
   const timelineEvents = [
@@ -202,9 +177,9 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
   const hasAnyDate = timelineEvents.some((event) => Boolean(event.date));
 
   return (
-    <div className="bg-white dark:bg-[#161f30] rounded-2xl border border-slate-200/80 dark:border-white/[0.08] shadow-[0_1px_3px_rgba(0,0,0,0.04)] hover:shadow-md hover:border-slate-300 dark:hover:border-white/20 transition-all duration-200 overflow-hidden">
+    <div className="ipo-card flex h-full flex-col hover:shadow-md transition-shadow duration-200 overflow-hidden">
       {/* Top Section */}
-      <div className="p-3.5 sm:p-4">
+      <div className="p-4 sm:p-5">
         {/* Row 1: Logo & Company Name/Dates on Left, Action Pill always on Top-Right */}
         <div className="flex items-start justify-between gap-2.5 sm:gap-3">
           {/* Left: Logo & Company Name */}
@@ -216,25 +191,25 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
             {ipo.logoUrl && !imageError ? (
               <img
                 src={ipo.logoUrl}
-                alt={ipo.companyName}
+                alt=""
                 loading="lazy"
                 referrerPolicy="no-referrer"
                 onError={() => setImageError(true)}
                 className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl object-contain bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 p-1 shrink-0"
               />
             ) : (
-              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-blue-600 text-white flex items-center justify-center font-bold text-xs tracking-wider shrink-0 shadow-2xs">
+              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-teal-100 text-teal-900 dark:bg-teal-900 dark:text-teal-100 flex items-center justify-center font-bold text-xs tracking-wider shrink-0 shadow-2xs">
                 {getLogoInitials()}
               </div>
             )}
 
             {/* Company details */}
             <div className="min-w-0 flex-1">
-              <h3 className="font-bold text-sm sm:text-base text-slate-900 dark:text-white uppercase tracking-tight group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors leading-tight truncate">
-                {ipo.symbol || ipo.companyName}
-              </h3>
-              <p className="text-xs text-slate-600 dark:text-slate-300 font-medium truncate mt-0.5">
+              <h3 className="font-extrabold text-[1.08rem] tracking-tight leading-tight group-hover:text-teal-700 dark:group-hover:text-teal-300">
                 {ipo.companyName}
+              </h3>
+              <p className="ipo-muted text-xs font-semibold mt-1">
+                {ipo.category === 'SME' ? 'SME' : 'Mainboard'}{ipo.symbol && ` · ${ipo.symbol}`}
               </p>
               {/* 3. Open–Close date stays under company name */}
               <span className="text-[11px] text-slate-400 dark:text-slate-400 font-normal block mt-0.5">
@@ -244,7 +219,7 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
           </Link>
 
           {/* Right: Action Pill & Dates Button stacked vertically */}
-          <div className="shrink-0 flex flex-col items-stretch justify-start gap-2 pt-0.5 w-[88px] sm:w-[100px]">
+          <div className="shrink-0 flex flex-col items-stretch justify-start gap-2 pt-0.5 w-[96px] sm:w-[104px]">
             <span
               className={cn(
                 'text-[10px] sm:text-[11px] font-bold px-1.5 py-1.5 sm:py-1.5 rounded-xl uppercase tracking-wider block text-center leading-none whitespace-nowrap shadow-2xs',
@@ -253,6 +228,7 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
             >
               {actionBadge.label}
             </span>
+            <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={(e) => {
@@ -263,13 +239,12 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
               aria-expanded={isDatesExpanded}
               aria-label="Toggle IPO dates timeline"
               className={cn(
-                'inline-flex items-center justify-center gap-1 py-1 rounded-xl text-[11px] sm:text-xs font-semibold transition-all border cursor-pointer select-none',
+                'flex-1 min-h-8 inline-flex items-center justify-center gap-1 py-1 rounded-lg text-[11px] sm:text-xs font-semibold transition-all border cursor-pointer select-none',
                 isDatesExpanded
                   ? 'bg-blue-50 text-blue-600 border-blue-200 dark:bg-blue-950/60 dark:text-blue-400 dark:border-blue-800/60 shadow-xs'
                   : 'bg-blue-50/70 text-blue-600 border-blue-100 hover:bg-blue-50 hover:border-blue-200 dark:bg-blue-950/30 dark:text-blue-400 dark:border-blue-900/50'
               )}
             >
-              <Calendar className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
               <span>Dates</span>
               {isDatesExpanded ? (
                 <ChevronUp className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
@@ -277,6 +252,13 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
                 <ChevronDown className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
               )}
             </button>
+            {onToggleSave && (
+              <button type="button" aria-pressed={saved} aria-label={`${saved ? 'Unsave' : 'Save'} ${ipo.companyName}`}
+                onClick={onToggleSave} className={cn('grid size-8 shrink-0 place-items-center rounded-xl border border-[var(--ipo-line)] cursor-pointer', saved && 'bg-[var(--ipo-selected)] text-[var(--ipo-accent)]')}>
+                <Bookmark size={17} fill={saved ? 'currentColor' : 'none'} aria-hidden />
+              </button>
+            )}
+            </div>
           </div>
         </div>
 
@@ -322,65 +304,61 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
       </div>
 
       {/* Card Metrics: 2-column grid on all breakpoints */}
-      <div className="bg-slate-50/90 dark:bg-[#111827] px-3.5 sm:px-4 py-2.5 border-t border-slate-100/90 dark:border-white/[0.04] text-left grid grid-cols-2 gap-2.5 sm:gap-x-4 sm:gap-y-2.5">
+      <div className="ipo-metrics flex-1 content-start px-4 sm:px-5 py-3.5 text-left grid grid-cols-2 gap-2.5 sm:gap-x-4 sm:gap-y-2.5">
         {isListed ? (
           <>
             <div className="min-w-0">
-              <span className="text-[10px] font-medium text-slate-400 dark:text-slate-400 block truncate">
-                Price Range
+              <span className="text-[11px] font-semibold ipo-muted block truncate">
+                Issue Price
               </span>
-              <strong className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 truncate">
-                {formatPriceRange()}
+              <strong className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 break-words">
+                {formatPriceReturn(issuePrice).text}
               </strong>
             </div>
             <div className="min-w-0">
-              <span className="text-[10px] font-medium text-slate-400 dark:text-slate-400 block truncate">
+              <span className="text-[11px] font-semibold ipo-muted block truncate">
                 Listing Price
               </span>
               <strong
                 className={cn(
-                  'text-xs font-semibold font-numeric block mt-0.5 truncate',
-                  listingData.isPositive
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-rose-600 dark:text-rose-400'
+                  'text-sm font-semibold font-numeric block mt-0.5 break-words',
+                  listingData.tone
                 )}
               >
                 {listingData.text}
               </strong>
             </div>
             <div className="min-w-0">
-              <span className="text-[10px] font-medium text-slate-400 dark:text-slate-400 block truncate">
+              <span className="text-[11px] font-semibold ipo-muted block truncate">
                 Current Price
               </span>
               <strong
                 className={cn(
-                  'text-xs font-semibold font-numeric block mt-0.5 truncate',
-                  currentData.isPositive
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-rose-600 dark:text-rose-400'
+                  'text-sm font-semibold font-numeric block mt-0.5 break-words',
+                  currentData.tone
                 )}
               >
                 {currentData.text}
               </strong>
             </div>
             <div className="min-w-0">
-              <span className="text-[10px] font-medium text-slate-400 dark:text-slate-400 block truncate">
+              <span className="text-[11px] font-semibold ipo-muted block truncate">
                 Lot Size
               </span>
-              <strong className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 truncate">
+              <strong className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 break-words">
                 {formatLotSize()}
               </strong>
             </div>
             <div className="min-w-0">
-              <span className="text-[10px] font-medium text-slate-400 dark:text-slate-400 block truncate">
-                Last GMP
+              <span className="text-[11px] font-semibold ipo-muted block truncate">
+                Last pre-listing GMP
               </span>
               <strong
                 className={cn(
-                  'text-xs font-semibold font-numeric block mt-0.5 truncate',
-                  (ipo.listing?.finalGmp ?? gmpAmount) != null && Number(ipo.listing?.finalGmp ?? gmpAmount) > 0
+                  'text-sm font-semibold font-numeric block mt-0.5 break-words',
+                  (lastGmp.amount ?? 0) > 0
                     ? 'text-emerald-600 dark:text-emerald-400'
-                    : (ipo.listing?.finalGmp ?? gmpAmount) != null && Number(ipo.listing?.finalGmp ?? gmpAmount) < 0
+                    : (lastGmp.amount ?? 0) < 0
                     ? 'text-rose-600 dark:text-rose-400'
                     : 'text-slate-700 dark:text-slate-300'
                 )}
@@ -390,12 +368,12 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
             </div>
             <div className="min-w-0">
               <span
-                className="text-[10px] font-medium text-slate-400 dark:text-slate-400 block truncate"
+                className="text-[11px] font-semibold ipo-muted block truncate"
                 title="Overall Subscription"
               >
                 Overall Sub.
               </span>
-              <strong className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 truncate">
+              <strong className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 break-words">
                 {formatOverallSubscription()}
               </strong>
             </div>
@@ -403,20 +381,20 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
         ) : (
           <>
             <div className="min-w-0">
-              <span className="text-[10px] font-medium text-slate-400 dark:text-slate-400 block truncate">
+              <span className="text-[11px] font-semibold ipo-muted block truncate">
                 Price Range
               </span>
-              <strong className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 truncate">
+              <strong className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 truncate">
                 {formatPriceRange()}
               </strong>
             </div>
             <div className="min-w-0">
-              <span className="text-[10px] font-medium text-slate-400 dark:text-slate-400 block truncate">
-                GMP
+              <span className="text-[11px] font-semibold ipo-muted block truncate">
+                {ipo.feedStage === 'PAST' ? 'Latest pre-listing GMP' : 'GMP'}
               </span>
               <strong
                 className={cn(
-                  'text-xs font-semibold font-numeric block mt-0.5 truncate',
+                  'text-sm font-semibold font-numeric block mt-0.5 truncate',
                   gmpPercent != null && gmpPercent > 0
                     ? 'text-emerald-600 dark:text-emerald-400'
                     : gmpPercent != null && gmpPercent < 0
@@ -429,23 +407,33 @@ export function IpoCard({ ipo, isListedView }: IpoCardProps) {
             </div>
             <div className="min-w-0">
               <span
-                className="text-[10px] font-medium text-slate-400 dark:text-slate-400 block truncate"
+                className="text-[11px] font-semibold ipo-muted block truncate"
                 title="Overall Subscription"
               >
                 Overall Sub.
               </span>
-              <strong className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 truncate">
+              <strong className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 truncate">
                 {formatOverallSubscription()}
               </strong>
             </div>
             <div className="min-w-0">
-              <span className="text-[10px] font-medium text-slate-400 dark:text-slate-400 block truncate">
+              <span className="text-[11px] font-semibold ipo-muted block truncate">
                 Lot Size
               </span>
-              <strong className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 truncate">
+              <strong className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 truncate">
                 {formatLotSize()}
               </strong>
             </div>
+          </>
+        )}
+        {!isListed && ipo.feedStage === 'PAST' && (
+          <>
+            {['Listing Price', 'Current Price'].map((label) => (
+              <div key={label}>
+                <span className="ipo-muted block text-[11px] font-semibold">{label}</span>
+                <strong className="text-xs">Awaiting listing</strong>
+              </div>
+            ))}
           </>
         )}
       </div>

@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fallbackService } from '@/lib/ingestion/fallback-service';
 import { usageTracker } from '@/lib/ingestion/usage-tracker';
+import { refreshCompanyResearch } from '@/lib/services/company-research';
 import { cleanupExpiredIpoData } from '@/lib/data/retention';
+import { refreshIpoLifecycle } from '@/lib/data/lifecycle';
 
 /**
  * ==============================================================================
@@ -12,7 +14,7 @@ import { cleanupExpiredIpoData } from '@/lib/data/retention';
  * Rules:
  * 1. Protected by server-side CRON_SECRET authentication header.
  * 2. Never exposes or logs secret values.
- * 3. Uses strictly ONE external provider per successful execution (IPO Alerts -> fallback to IPO Guru).
+ * 3. Runs the configured providers for the requested mode.
  * 4. Persists normalized records into Neon DB so client reads remain 100% cached.
  * ==============================================================================
  */
@@ -62,7 +64,7 @@ export async function GET() {
 
 /**
  * POST /api/ingest/trigger
- * Triggers a backend ingestion cycle with single-provider execution and automatic fallback.
+ * Triggers a backend ingestion cycle for the requested mode.
  */
 export async function POST(req: NextRequest) {
   if (!authenticateRequest(req)) {
@@ -75,7 +77,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let bodyOptions: { mode?: 'full' | 'static' | 'dynamic' | 'cleanup'; resetQuotaBeforeRun?: boolean; source?: string } = {};
+  let bodyOptions: { mode?: 'full' | 'static' | 'dynamic' | 'cleanup' | 'gmp' | 'cmp' | 'lifecycle' | 'research'; resetQuotaBeforeRun?: boolean; useReservedQuota?: boolean; source?: string; slug?: string } = {};
   try {
     const json = await req.json();
     bodyOptions = json || {};
@@ -83,37 +85,37 @@ export async function POST(req: NextRequest) {
     // Body is optional
   }
 
-  if (!bodyOptions.mode) {
-    const now = new Date();
-    const utcHour = now.getUTCHours();
-    const utcMin = now.getUTCMinutes();
+  const mode = bodyOptions.mode ?? 'full';
 
-    // Twice daily (02:00 & 14:00 UTC), run full static+dynamic sync
-    if ((utcHour === 2 || utcHour === 14) && utcMin < 30) {
-      bodyOptions.mode = 'full';
-    } else {
-      bodyOptions.mode = 'dynamic';
+  if (mode === 'lifecycle') return NextResponse.json({ mode, result: await refreshIpoLifecycle() });
+
+  if (mode === 'research') {
+    await usageTracker.syncWithDatabase();
+    try {
+      const result = await refreshCompanyResearch({ slug: bodyOptions.slug });
+      return NextResponse.json({ mode: 'research', result }, { status: result.error ? 502 : 200 });
+    } catch (error) {
+      console.warn('[Ingestion] Company research failed:', error);
+      return NextResponse.json({ mode: 'research', error: 'Company research failed' }, { status: 500 });
     }
   }
 
+  await usageTracker.syncWithDatabase();
   if (bodyOptions.resetQuotaBeforeRun) {
     fallbackService.resetLockout();
-  } else {
-    await usageTracker.syncWithDatabase();
   }
 
   try {
-    const result = await fallbackService.executeIngestionCycle(bodyOptions);
+    const result = await fallbackService.executeIngestionCycle({ ...bodyOptions, mode });
 
-    // Periodically enforce 7-day database retention on listed IPOs in background
-    cleanupExpiredIpoData().catch((err) => {
-      console.warn('[Ingestion] Retention cleanup error:', err);
-    });
+    if (mode === 'full') {
+      await cleanupExpiredIpoData();
+    }
 
     return NextResponse.json(
       {
         status: result.success ? 'success' : 'failed',
-        mode: bodyOptions.mode,
+        mode,
         result,
         currentReport: fallbackService.getProviderStatusReport(),
       },

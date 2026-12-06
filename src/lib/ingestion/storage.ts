@@ -1,4 +1,9 @@
+import { LISTED_IPO_RETENTION_DAYS } from '@/lib/data/retention';
+import { isBeforeListing } from '@/lib/ipo-prices';
+import { saveMarketQuoteSnapshot } from '@/lib/data/market-quote-snapshot';
+import type { IpoMarketQuote } from '@/types/ipo';
 import { db, isDatabaseConfigured } from '@/db';
+import { getDaysPriorIST, getISTDateString } from '@/lib/data/ipos';
 import {
   ipos,
   ipoDates,
@@ -19,7 +24,6 @@ import {
   validateGmpPayload,
   validateSubscriptionPayload,
 } from './validator';
-import { generateGeminiAbout } from '@/lib/services/gemini-enrichment';
 import {
   mergeIpoRecord,
   mergeIpoDates,
@@ -90,6 +94,9 @@ export async function saveIngestionDataToNeon(
     const dataSourceId = dataSourceRow.id;
     const validationIssues: Array<{ slug: string; warnings: string[]; errors: string[] }> = [];
     let savedIposCount = 0;
+    const asOfDate = getISTDateString(fetchedAt);
+    const listingCutoff = getDaysPriorIST(asOfDate, LISTED_IPO_RETENTION_DAYS);
+    const marketQuotes = new Map<string, IpoMarketQuote>();
 
     // 2. Validate and upsert each IPO and its dates
     for (const rawItem of ipoList) {
@@ -139,6 +146,8 @@ export async function saveIngestionDataToNeon(
       }
 
       const item = validation.data;
+      const retentionDate = item.dates.listingDate ?? existingDates?.listingDate;
+      if (retentionDate && retentionDate <= listingCutoff) continue;
 
       // 1. Field-level non-destructive merge of IPO core fields
       const mergedIpo = mergeIpoRecord(existingIpo, item);
@@ -149,6 +158,11 @@ export async function saveIngestionDataToNeon(
         .values({
           companyName: mergedIpo.companyName,
           symbol: mergedIpo.symbol,
+          isin: mergedIpo.isin,
+          isArchived: mergedIpo.isArchived,
+          currentMarketPrice: mergedIpo.currentMarketPrice,
+          currentGainPct: mergedIpo.currentGainPct,
+          listingGainPct: mergedIpo.listingGainPct,
           slug: mergedIpo.slug,
           category: mergedIpo.category,
           status: mergedIpo.status,
@@ -178,6 +192,11 @@ export async function saveIngestionDataToNeon(
           set: {
             companyName: mergedIpo.companyName,
             symbol: mergedIpo.symbol,
+            isin: mergedIpo.isin,
+            isArchived: mergedIpo.isArchived,
+            currentMarketPrice: mergedIpo.currentMarketPrice,
+            currentGainPct: mergedIpo.currentGainPct,
+            listingGainPct: mergedIpo.listingGainPct,
             category: mergedIpo.category,
             status: mergedIpo.status,
             priceBandMin: mergedIpo.priceBandMin,
@@ -203,22 +222,6 @@ export async function saveIngestionDataToNeon(
           },
         })
         .returning({ id: ipos.id });
-
-      if (upsertedIpo) {
-        // Backend enrichment layer: check cache, trigger Gemini if missing/changed
-        await generateGeminiAbout(upsertedIpo.id, {
-          companyName: mergedIpo.companyName,
-          category: mergedIpo.category,
-          description: mergedIpo.description,
-          strengths: mergedIpo.strengths,
-          risks: mergedIpo.risks,
-          slug: mergedIpo.slug,
-          rhpUrl: mergedIpo.rhpUrl,
-          drhpUrl: mergedIpo.drhpUrl,
-        }).catch((err) => {
-          console.warn(`[Gemini Enrichment] Skipped for ${mergedIpo.companyName}:`, err);
-        });
-      }
 
       savedIposCount++;
 
@@ -270,7 +273,7 @@ export async function saveIngestionDataToNeon(
           .limit(1);
 
         const mergedListing = mergeListingResults(existingListing, {
-          issuePrice: item.issuePrice ?? (item.priceBandMax != null ? Number(item.priceBandMax) : item.listingPrice),
+          issuePrice: item.issuePrice ?? (item.priceBandMin && item.priceBandMin === item.priceBandMax ? item.priceBandMax : undefined),
           listingPrice: item.listingPrice,
           listedDate: mergedDates.listingDate || undefined,
         });
@@ -294,9 +297,15 @@ export async function saveIngestionDataToNeon(
         }
       }
 
+      const listedDate = mergedDates.listingDate ?? undefined;
+      if (item.currentPrice && listedDate && listedDate <= asOfDate) {
+        marketQuotes.set(upsertedIpo.id, { ltp: item.currentPrice, lastUpdated: fetchedAt.toISOString(), source: providerName });
+      }
+
       // 4. Field-level non-destructive merge for GMP snapshots
       const matchingGmp = gmpData.filter((g) => g.companySlug === item.slug);
       for (const gmp of matchingGmp) {
+        if (item.status === 'LISTED' || !isBeforeListing(fetchedAt, listedDate) || !isBeforeListing(gmp.sourceTimestamp, listedDate)) continue;
         const gmpValidation = validateGmpPayload(gmp);
         if (gmpValidation.isValid && gmpValidation.data) {
           const [latestExistingGmp] = await db
@@ -358,6 +367,12 @@ export async function saveIngestionDataToNeon(
             .limit(1);
 
           const mergedSub = mergeSubscriptionSnapshot(latestExistingSub, subValidation.data);
+          if (latestExistingSub &&
+              latestExistingSub.snapshotTimestamp.getTime() >= subValidation.data.snapshotTimestamp.getTime() &&
+              Object.entries(mergedSub).every(([key, value]) => {
+                const previous = latestExistingSub[key as keyof typeof mergedSub];
+                return previous === value || (previous != null && value != null && Number(previous) === Number(value));
+              })) continue;
 
           await db.insert(ipoSubscriptionHistory).values({
             ipoId: upsertedIpo.id,
@@ -371,6 +386,8 @@ export async function saveIngestionDataToNeon(
             employeeSubscription: mergedSub.employeeSubscription,
             shareholderSubscription: mergedSub.shareholderSubscription,
             totalSubscription: mergedSub.totalSubscription,
+            sharesOffered: mergedSub.sharesOffered,
+            sharesBid: mergedSub.sharesBid,
             fetchedTimestamp: fetchedAt,
           });
         }
@@ -383,12 +400,14 @@ export async function saveIngestionDataToNeon(
     for (const gmp of gmpData) {
       if (processedSlugs.has(gmp.companySlug)) continue;
       const [existingIpo] = await db
-        .select()
+        .select({ id: ipos.id, status: ipos.status, listingDate: ipoDates.listingDate })
         .from(ipos)
+        .leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
         .where(eq(ipos.slug, gmp.companySlug))
         .limit(1);
 
-      if (existingIpo) {
+      if (existingIpo && existingIpo.status !== 'LISTED' && isBeforeListing(fetchedAt, existingIpo.listingDate ?? undefined) &&
+          isBeforeListing(gmp.sourceTimestamp, existingIpo.listingDate ?? undefined)) {
         const gmpValidation = validateGmpPayload(gmp);
         if (gmpValidation.isValid && gmpValidation.data) {
           const [latestExistingGmp] = await db
@@ -459,6 +478,12 @@ export async function saveIngestionDataToNeon(
             .limit(1);
 
           const mergedSub = mergeSubscriptionSnapshot(latestExistingSub, subValidation.data);
+          if (latestExistingSub &&
+              latestExistingSub.snapshotTimestamp.getTime() >= subValidation.data.snapshotTimestamp.getTime() &&
+              Object.entries(mergedSub).every(([key, value]) => {
+                const previous = latestExistingSub[key as keyof typeof mergedSub];
+                return previous === value || (previous != null && value != null && Number(previous) === Number(value));
+              })) continue;
 
           await db.insert(ipoSubscriptionHistory).values({
             ipoId: existingIpo.id,
@@ -472,6 +497,8 @@ export async function saveIngestionDataToNeon(
             employeeSubscription: mergedSub.employeeSubscription,
             shareholderSubscription: mergedSub.shareholderSubscription,
             totalSubscription: mergedSub.totalSubscription,
+            sharesOffered: mergedSub.sharesOffered,
+            sharesBid: mergedSub.sharesBid,
             fetchedTimestamp: fetchedAt,
           });
 
@@ -479,6 +506,8 @@ export async function saveIngestionDataToNeon(
         }
       }
     }
+
+    await saveMarketQuoteSnapshot(marketQuotes);
 
     // 5. Record audit ingestion log including validation summary
     await db.insert(ingestionLogs).values({

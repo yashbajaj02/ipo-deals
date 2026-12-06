@@ -9,8 +9,8 @@ import { getIposFromDatabaseOrFallback, getRecentPastIpos } from '@/lib/data/ipo
  *
  * Rules:
  * 1. Reads ONLY from Neon PostgreSQL database cache.
- * 2. When status === 'LISTED' or tab === 'past', queries strictly within the 7-day
- *    listing window: listing_date >= CURRENT_DATE - INTERVAL '7 days'.
+ * 2. The Past tab includes only IPOs with a listing date in the recent seven-day
+ *    window. Closed IPOs remain outside Past until their listing date arrives.
  * 3. Edge cached for high performance and low DB load.
  * ==============================================================================
  */
@@ -26,7 +26,7 @@ export async function GET(req: NextRequest) {
         ? (categoryParam as 'MAINBOARD' | 'SME')
         : 'ALL';
 
-    if (status === 'LISTED' || tab === 'past') {
+    if (status === 'LISTED' && tab !== 'past') {
       const pastIpos = await getRecentPastIpos({ category });
 
       return NextResponse.json(
@@ -45,7 +45,11 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const ipos = await getIposFromDatabaseOrFallback();
+    const catalog = await getIposFromDatabaseOrFallback();
+    const ipos = tab === 'past'
+      ? catalog.filter((ipo) => ipo.feedStage === 'PAST' && (category === 'ALL' || ipo.category === category))
+        .sort((a, b) => (b.pastDate ?? '').localeCompare(a.pastDate ?? '') || a.companyName.localeCompare(b.companyName))
+      : catalog;
 
     return NextResponse.json(
       {

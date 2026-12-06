@@ -1,5 +1,6 @@
 import zlib from 'zlib';
 import { IpoMarketQuote } from '@/types/ipo';
+import { getActiveUpstoxToken } from '@/lib/services/upstox-token';
 
 /**
  * ==============================================================================
@@ -120,10 +121,10 @@ function findInstrumentKey(
  * Returns a map of `ipoId -> IpoMarketQuote`.
  */
 export async function getBulkMarketQuotes(
-  ipos: Array<{ id: string; symbol: string; companyName: string }>
+  ipos: Array<{ id: string; symbol: string; companyName: string; isin?: string | null }>
 ): Promise<Map<string, IpoMarketQuote>> {
   const result = new Map<string, IpoMarketQuote>();
-  const token = process.env.UPSTOX_ANALYTICS_TOKEN;
+  const token = getActiveUpstoxToken();
 
   if (!token || ipos.length === 0) {
     return result;
@@ -142,7 +143,7 @@ export async function getBulkMarketQuotes(
       continue;
     }
 
-    const key = findInstrumentKey(ipo.symbol, ipo.companyName, instruments);
+    const key = ipo.isin ? `NSE_EQ|${ipo.isin}` : findInstrumentKey(ipo.symbol, ipo.companyName, instruments);
     if (key) {
       missingKeys.push({ ipoId: ipo.id, instrumentKey: key });
     }
@@ -207,6 +208,7 @@ export async function getBulkMarketQuotes(
           const changePercent = cp != null && cp > 0 ? ((ltp - cp) / cp) * 100 : undefined;
 
           const parsedQuote: IpoMarketQuote = {
+            source: 'Upstox',
             ltp,
             change: netChange != null ? Number(netChange.toFixed(2)) : undefined,
             changePercent: changePercent != null ? Number(changePercent.toFixed(2)) : undefined,

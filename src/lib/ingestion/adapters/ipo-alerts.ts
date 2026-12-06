@@ -23,6 +23,8 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
   readonly providerName = 'IPO Alerts';
   readonly priorityRank = 1;
 
+  private rawList?: { expiresAt: number; promise: Promise<Record<string, unknown>[]> };
+
   private getApiKey(): string | undefined {
     return process.env.IPO_ALERTS_KEY || process.env.IPO_ALERTS_API_KEY;
   }
@@ -38,7 +40,12 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
 
     const baseUrl = process.env.IPO_ALERTS_BASE_URL || 'https://api.ipoalerts.in';
     // Free plan supports /ipos?status=open or /ipos (status=upcoming returns 400 on free plan)
-    const url = `${baseUrl}/ipos?status=open&page=${page}`;
+    const url = new URL(`${baseUrl}/ipos`);
+    url.searchParams.set('status', 'open');
+    url.searchParams.set('page', String(page));
+    if (process.env.IPO_ALERTS_INCLUDE_GMP === 'true') {
+      url.searchParams.set('includeGmp', 'true');
+    }
 
     try {
       await usageTracker.recordRequest(this.providerId);
@@ -84,58 +91,40 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
     }
   }
 
+  private fetchRawList(): Promise<Record<string, unknown>[]> {
+    if (this.rawList && this.rawList.expiresAt > Date.now()) {
+      return this.rawList.promise;
+    }
+
+    const promise = this.loadRawList().catch((error) => {
+      this.rawList = undefined;
+      throw error;
+    });
+    this.rawList = { expiresAt: Date.now() + 60_000, promise };
+    return promise;
+  }
+
+  private async loadRawList(): Promise<Record<string, unknown>[]> {
+    const firstPage = await this.fetchPage(1);
+    const items = [...firstPage.items];
+    // Free tier permits only the first open-IPO result; never burn quota on pagination.
+    return items;
+  }
+
+  private getSlug(item: Record<string, unknown>): string {
+    const companyName = String(item.name || item.company || item.company_name || item.display_name || '');
+    return String(item.slug || companyName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, ''));
+  }
+
   async fetchIpos(): Promise<NormalizedIpoPayload[]> {
-    if (!usageTracker.hasQuota(this.providerId)) {
-      const remaining = usageTracker.getRemainingRequests(this.providerId);
-      const tomorrow = new Date();
-      tomorrow.setUTCHours(24, 0, 0, 0);
-      throw new ProviderQuotaExceededError(
-        this.providerId,
-        tomorrow,
-        `IPO Alerts daily request quota exhausted (${remaining} remaining today).`
-      );
-    }
-
-    const apiKey = this.getApiKey();
-    if (!apiKey) {
-      throw new ProviderUnavailableError(
-        this.providerId,
-        'IPO Alerts API key is not configured in environment variables (IPO_ALERTS_KEY).'
-      );
-    }
-
     try {
-      const combinedMap = new Map<string, Record<string, unknown>>();
-
-      // Fetch page 1 (1 request)
-      const page1 = await this.fetchPage(1);
-      for (const item of page1.items) {
-        const id = String(item.id || item.slug || item.symbol || item.name || '');
-        if (id && !combinedMap.has(id)) combinedMap.set(id, item);
-      }
-
-      // Fetch page 2 if additional items exist and quota is available (max 2 requests per static cycle)
-      if (page1.totalPages > 1 && usageTracker.hasQuota(this.providerId)) {
-        const page2 = await this.fetchPage(2);
-        for (const item of page2.items) {
-          const id = String(item.id || item.slug || item.symbol || item.name || '');
-          if (id && !combinedMap.has(id)) combinedMap.set(id, item);
-        }
-      }
-
-      const allItems = Array.from(combinedMap.values());
-
+      const allItems = await this.fetchRawList();
       const normalized: NormalizedIpoPayload[] = allItems.map((item: Record<string, unknown>) => {
         const companyName = String(
           item.name || item.company || item.company_name || item.display_name || ''
         );
         const symbol = item.symbol ? String(item.symbol) : item.ticker ? String(item.ticker) : undefined;
-        const slug = String(
-          item.slug ||
-            (companyName
-              ? companyName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')
-              : '')
-        );
+        const slug = this.getSlug(item);
         const typeStr = String(item.type || item.market_type || item.board || item.category || '').toUpperCase();
         const isSme =
           typeStr === 'SME' ||
@@ -240,12 +229,13 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
         return {
           companyName,
           symbol,
+          isin: item.isin ? String(item.isin) : undefined,
           slug,
           category: isSme ? 'SME' : 'MAINBOARD',
           status,
           priceBandMin,
           priceBandMax,
-          issuePrice: priceBandMax,
+
           lotSize,
           minInvestment,
           issueSizeCrores,
@@ -273,12 +263,50 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
   }
 
   async fetchGmpData(): Promise<NormalizedGmpPayload[]> {
-    // IPO Alerts does not have bulk GMP endpoints on the free plan, so returns empty array safely
-    return [];
+    return (await this.fetchRawList()).flatMap((item) => {
+      if (String(item.status).toLowerCase() === 'listed' || item.is_listed === true) return [];
+      const gmp = item.gmp as { lastUpdatedAt?: string; aggregations?: { median?: number } } | undefined;
+      const companySlug = this.getSlug(item);
+      const gmpAmount = gmp?.aggregations?.median;
+      if (!companySlug || typeof gmpAmount !== 'number' || !Number.isFinite(gmpAmount)) return [];
+
+      const band = String(item.priceRange ?? item.price_band ?? '').split(/[-–]/);
+      const cap = Number(item.priceBandMax ?? band.at(-1)?.replace(/[₹,]/g, ''));
+      return [{
+        companySlug,
+        gmpAmount,
+        gmpPercentage: cap > 0 ? gmpAmount / cap * 100 : 0,
+        estimatedListingPrice: cap > 0 ? cap + gmpAmount : undefined,
+        sourceTimestamp: gmp?.lastUpdatedAt ? new Date(gmp.lastUpdatedAt) : new Date(),
+        providerId: this.providerId,
+      }];
+    });
   }
 
   async fetchSubscriptionData(): Promise<NormalizedSubscriptionPayload[]> {
-    // IPO Alerts does not track multi-tranche subscriptions, returns empty array safely
-    return [];
+    return (await this.fetchRawList()).flatMap((item) => {
+      const subscription = item.subscription as Record<string, unknown> | undefined;
+      const categories = subscription?.categories && typeof subscription.categories === 'object' ? subscription.categories as Record<string, unknown> : {};
+      const companySlug = this.getSlug(item);
+      const number = (...values: unknown[]) => { for (const value of values) { const n = Number(typeof value === 'string' ? value.replace(/,/g, '').replace(/x$/i, '') : value); if (Number.isFinite(n) && n >= 0) return n; } return undefined; };
+      const totalSubscription = number(subscription?.timesSubscribed, subscription?.total, subscription?.overall);
+      if (!companySlug || totalSubscription === undefined) return [];
+
+      return [{
+        companySlug,
+        totalSubscription,
+        qibSubscription: number(categories.qib, categories.QIB, subscription?.qib),
+        niiSubscription: number(categories.nii, categories.NII, subscription?.nii),
+        bNiiSubscription: number(categories.bnii, categories.BNII, subscription?.bnii),
+        sNiiSubscription: number(categories.snii, categories.SNII, subscription?.snii),
+        retailSubscription: number(categories.retail, categories.Retail, subscription?.retail),
+        employeeSubscription: number(categories.employee, subscription?.employee),
+        shareholderSubscription: number(categories.shareholder, subscription?.shareholder),
+        sharesOffered: number(subscription?.shares_offered, subscription?.sharesOffered),
+        sharesBid: number(subscription?.shares_bid, subscription?.sharesBid),
+        snapshotTimestamp: subscription?.updatedAt ? new Date(String(subscription.updatedAt)) : new Date(),
+        providerId: this.providerId,
+      }];
+    });
   }
 }

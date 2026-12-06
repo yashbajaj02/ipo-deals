@@ -20,6 +20,11 @@ import {
 export interface ExistingIpoRecord {
   companyName: string;
   symbol: string | null;
+  isin: string | null;
+  isArchived: boolean;
+  currentMarketPrice: string | null;
+  currentGainPct: string | null;
+  listingGainPct: string | null;
   slug: string;
   category: 'MAINBOARD' | 'SME' | 'UNKNOWN';
   status: 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED';
@@ -62,6 +67,8 @@ export interface ExistingSubscriptionRecord {
   employeeSubscription: string | null;
   shareholderSubscription: string | null;
   totalSubscription: string;
+  sharesOffered: number | null;
+  sharesBid: number | null;
 }
 
 export interface ExistingGmpRecord {
@@ -90,6 +97,13 @@ export function mergeIpoRecord(
     symbol: incoming.symbol && incoming.symbol.trim().length > 0
       ? incoming.symbol.trim()
       : (existing?.symbol ?? null),
+    isin: incoming.isin && incoming.isin.trim().length > 0
+      ? incoming.isin.trim()
+      : (existing?.isin ?? null),
+    isArchived: existing?.isArchived ?? false,
+    currentMarketPrice: incoming.currentPrice != null && Number(incoming.currentPrice) > 0 ? String(incoming.currentPrice) : (existing?.currentMarketPrice ?? null),
+    currentGainPct: incoming.currentPrice != null && existing?.priceBandMax && Number(existing.priceBandMax) > 0 ? String(((Number(incoming.currentPrice) - Number(existing.priceBandMax)) / Number(existing.priceBandMax)) * 100) : (existing?.currentGainPct ?? null),
+    listingGainPct: incoming.listingGainPct != null ? String(incoming.listingGainPct) : (existing?.listingGainPct ?? null),
     slug: incoming.slug,
     category: incoming.category && incoming.category !== 'UNKNOWN'
       ? incoming.category
@@ -218,6 +232,8 @@ export function mergeSubscriptionSnapshot(
     totalSubscription: incoming.totalSubscription != null && !isNaN(Number(incoming.totalSubscription))
       ? String(incoming.totalSubscription)
       : (existing?.totalSubscription || '0'),
+    sharesOffered: incoming.sharesOffered != null && Number.isFinite(Number(incoming.sharesOffered)) ? Number(incoming.sharesOffered) : (existing?.sharesOffered ?? null),
+    sharesBid: incoming.sharesBid != null && Number.isFinite(Number(incoming.sharesBid)) ? Number(incoming.sharesBid) : (existing?.sharesBid ?? null),
   };
 }
 

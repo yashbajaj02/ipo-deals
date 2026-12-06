@@ -11,6 +11,10 @@ export type IpoStatus = z.infer<typeof IpoStatusSchema>;
 export const NormalizedIpoPayloadSchema = z.object({
   companyName: z.string().min(1),
   symbol: z.string().nullable().optional(),
+  isin: z.string().nullable().optional(),
+  listingGainPct: z.number().nullable().optional(),
+  sharesOffered: z.number().int().nullable().optional(),
+  sharesBid: z.number().int().nullable().optional(),
   slug: z.string().min(1),
   category: IpoCategorySchema,
   status: IpoStatusSchema,
@@ -36,6 +40,7 @@ export const NormalizedIpoPayloadSchema = z.object({
   strengths: z.array(z.string()).nullable().optional(),
   risks: z.array(z.string()).nullable().optional(),
   listingPrice: z.number().nullable().optional(),
+  currentPrice: z.number().positive().nullable().optional(),
   dates: z.object({
     offerStartDate: z.string().nullable().optional(), // YYYY-MM-DD
     offerEndDate: z.string().nullable().optional(),
@@ -70,6 +75,8 @@ export const NormalizedSubscriptionPayloadSchema = z.object({
   employeeSubscription: z.number().nullable().optional(),
   shareholderSubscription: z.number().nullable().optional(),
   totalSubscription: z.number(),
+  sharesOffered: z.number().int().nullable().optional(),
+  sharesBid: z.number().int().nullable().optional(),
   providerId: z.string(),
 });
 export type NormalizedSubscriptionPayload = z.infer<typeof NormalizedSubscriptionPayloadSchema>;

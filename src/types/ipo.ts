@@ -1,3 +1,5 @@
+import type { IssueResearch } from '@/lib/data/research-summary';
+
 /**
  * ==============================================================================
  * CORE IPO TYPES & INTERFACES
@@ -22,6 +24,8 @@ export interface IpoSubscriptionData {
   employee?: number;
   shareholder?: number;
   total: number;
+  retailAllotmentProbability?: number;
+  totalDemandInCrores?: number;
   lastUpdated?: string;
 }
 
@@ -46,6 +50,7 @@ export interface IpoListingData {
 }
 
 export interface IpoMarketQuote {
+  source?: string;
   ltp?: number;
   change?: number;
   changePercent?: number;
@@ -54,6 +59,8 @@ export interface IpoMarketQuote {
   lastUpdated?: string;
 }
 
+export type IpoFeedStage = 'UPCOMING' | 'CURRENT' | 'CLOSED' | 'PAST';
+
 export interface IpoItem {
   id: string;
   companyName: string;
@@ -61,6 +68,8 @@ export interface IpoItem {
   slug: string;
   category: 'MAINBOARD' | 'SME';
   status: 'OPEN' | 'UPCOMING' | 'CLOSED' | 'LISTED';
+  feedStage?: IpoFeedStage;
+  pastDate?: string;
   priceBandMin?: number;
   priceBandMax?: number;
   issuePrice?: number;
@@ -81,6 +90,9 @@ export interface IpoItem {
   logoUrl?: string;
   description?: string;
   aiDescription?: string;
+  aiResearchSources?: Array<{ title: string; url: string }>;
+  issueResearch?: IssueResearch;
+  researchProviders?: { about?: string | null; issue?: Partial<Record<keyof IssueResearch, string>> };
   strengths?: string[];
   risks?: string[];
   dates: IpoDatesData;
@@ -88,6 +100,7 @@ export interface IpoItem {
     amount: number;
     percentage: number;
     estimatedListingPrice?: number;
+    estimatedGainPercent?: number;
     trend?: 'up' | 'down' | 'flat';
     source?: string;
     sourceTimestamp?: string;

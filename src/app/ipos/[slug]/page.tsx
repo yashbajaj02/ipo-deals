@@ -12,10 +12,15 @@
 import React, { use, useState, useEffect, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { IpoItem } from '@/types/ipo';
+import { formatPriceReturn, lastPreListingGmp } from '@/lib/ipo-prices';
+import type { IssueResearchField } from '@/lib/data/research-summary';
 import { SubscriptionGauge } from '@/components/ui/SubscriptionGauge';
+import { IpoQuickTools } from '@/components/ipo/IpoQuickTools';
+import { useIpoWatchlist } from '@/lib/use-ipo-watchlist';
 import { ThemeToggle } from '@/components/ui/ThemeToggle';
 import {
   ArrowLeft,
+  Bookmark,
   Info,
   ChevronDown,
   ChevronUp,
@@ -51,6 +56,7 @@ function getServerSnapshot() {
 
 export default function IpoDetailPage({ params }: PageProps) {
   const resolvedParams = use(params);
+  const { saved, toggle } = useIpoWatchlist();
   const [activeTab, setActiveTab] = useState<'overview' | 'gmp' | 'subscription' | 'dates' | 'listing'>('overview');
   const [isAboutExpanded, setIsAboutExpanded] = useState<boolean>(false);
   const [ipo, setIpo] = useState<IpoItem | null>(null);
@@ -95,7 +101,7 @@ export default function IpoDetailPage({ params }: PageProps) {
 
   if (isLoading) {
     return (
-      <div className="min-h-screen bg-[#f8fafc] text-slate-900 dark:bg-[#0b0f17] dark:text-[#f1f5f9] p-4 font-sans flex items-center justify-center">
+      <div className="ipo-shell ipo-detail min-h-screen p-4 font-sans flex items-center justify-center">
         <div className="text-center space-y-3">
           <div className="w-8 h-8 border-2 border-blue-600 border-t-transparent rounded-full animate-spin mx-auto" />
           <p className="text-xs text-slate-500 dark:text-slate-400">Loading IPO details...</p>
@@ -106,7 +112,7 @@ export default function IpoDetailPage({ params }: PageProps) {
 
   if (!ipo) {
     return (
-      <div className="min-h-screen bg-[#f8fafc] text-slate-900 dark:bg-[#0b0f17] dark:text-[#f1f5f9] p-4 font-sans flex flex-col items-center justify-center">
+      <div className="ipo-shell ipo-detail min-h-screen p-4 font-sans flex flex-col items-center justify-center">
         <div className="max-w-md w-full p-8 text-center rounded-2xl bg-white dark:bg-[#161f30] border border-slate-200/80 dark:border-white/[0.08] shadow-xs space-y-4">
           <div className="w-16 h-16 rounded-2xl bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 flex items-center justify-center mx-auto">
             <FileQuestion className="w-8 h-8 stroke-[1.75]" />
@@ -121,6 +127,7 @@ export default function IpoDetailPage({ params }: PageProps) {
           </div>
           <Link
             href={getBackDestination()}
+            aria-label="Back to IPO Deals"
             className="inline-flex items-center justify-center py-2.5 px-6 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl transition-colors shadow-md"
           >
             {fromTab === 'allotment' ? 'Back to Allotment' : 'Back to All IPOs'}
@@ -133,10 +140,10 @@ export default function IpoDetailPage({ params }: PageProps) {
   const currentIpo = ipo;
 
   return (
-    <div className="min-h-screen bg-[#f8fafc] text-slate-900 dark:bg-[#0b0f17] dark:text-[#f1f5f9] pb-8 font-sans select-none">
+    <div className="ipo-shell ipo-detail min-h-screen pb-8 font-sans select-none">
       {/* 1. TOP HEADER */}
-      <header className="sticky top-0 z-40 bg-white/95 dark:bg-[#0b0f17]/95 backdrop-blur-md border-b border-slate-200/90 dark:border-white/[0.08] px-4 py-3">
-        <div className="max-w-md mx-auto flex items-center justify-between">
+      <header className="ipo-topbar sticky top-0 z-40 px-4 py-3">
+        <div className="max-w-2xl mx-auto flex items-center justify-between">
           <Link
             href={getBackDestination()}
             className="p-1.5 -ml-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
@@ -155,9 +162,9 @@ export default function IpoDetailPage({ params }: PageProps) {
       </header>
 
       {/* 2. MAIN DETAIL CONTAINER */}
-      <main className="max-w-md mx-auto px-4 py-4 space-y-4">
+      <main className="max-w-2xl mx-auto px-4 py-4 space-y-4">
         {/* COMPANY HERO BANNER */}
-        <div className="flex items-center gap-3.5 bg-white dark:bg-[#161f30] p-4 rounded-2xl border border-slate-200/90 dark:border-white/[0.08] shadow-xs">
+        <div className="ipo-card flex items-start gap-3.5 p-4 sm:p-6">
           {currentIpo.logoUrl && !logoError ? (
             <img
               src={currentIpo.logoUrl}
@@ -174,7 +181,7 @@ export default function IpoDetailPage({ params }: PageProps) {
           )}
 
           <div className="min-w-0 flex-1">
-            <h1 className="font-extrabold text-base text-slate-900 dark:text-white leading-tight truncate">
+            <h1 className="font-extrabold text-2xl sm:text-3xl tracking-tight leading-tight">
               {currentIpo.companyName}
             </h1>
             <div className="flex items-center gap-2 mt-1 flex-wrap">
@@ -188,6 +195,8 @@ export default function IpoDetailPage({ params }: PageProps) {
                   ? 'Upcoming'
                   : currentIpo.status === 'LISTED'
                   ? 'Listed'
+                  : currentIpo.feedStage === 'PAST'
+                  ? 'Listed'
                   : 'Closed'}
               </span>
             </div>
@@ -195,7 +204,13 @@ export default function IpoDetailPage({ params }: PageProps) {
               {formatIpoDateRange(currentIpo.dates)}
             </span>
           </div>
+          <button type="button" aria-pressed={saved.has(currentIpo.slug)} aria-label={saved.has(currentIpo.slug) ? 'Unsave IPO' : 'Save IPO'}
+            className="ipo-field grid size-10 shrink-0 place-items-center cursor-pointer" onClick={() => toggle(currentIpo.slug)}>
+            <Bookmark size={18} fill={saved.has(currentIpo.slug) ? 'currentColor' : 'none'} aria-hidden />
+          </button>
         </div>
+
+        {activeTab === 'overview' && <IpoQuickTools key={currentIpo.slug} ipo={currentIpo} />}
 
         {/* SUBTABS: Overview | GMP | Subscription | Dates | Listing */}
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-white/[0.08] text-xs font-bold">
@@ -230,114 +245,42 @@ export default function IpoDetailPage({ params }: PageProps) {
                 <span>Issue Particulars</span>
               </h3>
 
-              <div className="grid grid-cols-2 gap-3 text-xs">
-                {/* Price Band */}
-                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                  <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Price Band</span>
-                  <span className="font-bold text-slate-900 dark:text-white font-numeric text-xs sm:text-sm mt-0.5 block">
-                    {currentIpo.priceBandMin && currentIpo.priceBandMax && currentIpo.priceBandMin !== currentIpo.priceBandMax
-                      ? `₹${currentIpo.priceBandMin} - ₹${currentIpo.priceBandMax}`
-                      : currentIpo.priceBandMax
-                      ? `₹${currentIpo.priceBandMax}`
-                      : '—'}
-                  </span>
-                </div>
-
-                {/* Issue Price */}
-                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                  <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Issue Price</span>
-                  <span className="font-bold text-slate-900 dark:text-white font-numeric text-xs sm:text-sm mt-0.5 block">
-                    {currentIpo.issuePrice ? `₹${currentIpo.issuePrice}` : '—'}
-                  </span>
-                </div>
-
-                {/* Lot Size */}
-                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                  <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Lot Size</span>
-                  <span className="font-bold text-slate-900 dark:text-white font-numeric text-xs sm:text-sm mt-0.5 block">
-                    {currentIpo.lotSize ? `${currentIpo.lotSize} shares` : '—'}
-                  </span>
-                </div>
-
-                {/* Min Investment */}
-                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                  <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Min. Investment</span>
-                  <span className="font-bold text-slate-900 dark:text-white font-numeric text-xs sm:text-sm mt-0.5 block">
-                    {currentIpo.minInvestment
-                      ? `₹${currentIpo.minInvestment.toLocaleString('en-IN')}`
-                      : '—'}
-                  </span>
-                </div>
-
-                {/* Issue Size */}
-                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                  <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Total Issue Size</span>
-                  <span className="font-bold text-slate-900 dark:text-white font-numeric text-xs sm:text-sm mt-0.5 block">
-                    {currentIpo.issueSizeCrores != null && currentIpo.issueSizeCrores > 0
-                      ? `₹${currentIpo.issueSizeCrores} Cr`
-                      : '—'}
-                  </span>
-                </div>
-
-                {/* Face Value */}
-                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                  <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Face Value</span>
-                  <span className="font-bold text-slate-900 dark:text-white font-numeric text-xs sm:text-sm mt-0.5 block">
-                    {currentIpo.faceValue != null ? `₹${currentIpo.faceValue} per share` : '—'}
-                  </span>
-                </div>
-
-                {/* Fresh Issue */}
-                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                  <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Fresh Issue</span>
-                  <span className="font-bold text-slate-900 dark:text-white font-numeric text-xs sm:text-sm mt-0.5 block">
-                    {currentIpo.freshIssueCrores != null && currentIpo.freshIssueCrores > 0
-                      ? `₹${currentIpo.freshIssueCrores} Cr`
-                      : '—'}
-                  </span>
-                </div>
-
-                {/* Offer for Sale (OFS) */}
-                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                  <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Offer for Sale (OFS)</span>
-                  <span className="font-bold text-slate-900 dark:text-white font-numeric text-xs sm:text-sm mt-0.5 block">
-                    {currentIpo.ofsCrores != null && currentIpo.ofsCrores > 0
-                      ? `₹${currentIpo.ofsCrores} Cr`
-                      : '—'}
-                  </span>
-                </div>
-
-                {/* Listing Exchange */}
-                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                  <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Listing Exchange</span>
-                  <span className="font-bold text-slate-900 dark:text-white text-xs sm:text-sm mt-0.5 block">
-                    {currentIpo.listingExchange || '—'}
-                  </span>
-                </div>
-
-                {/* Registrar */}
-                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                  <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Registrar</span>
-                  <span className="font-bold text-slate-900 dark:text-white text-xs sm:text-sm mt-0.5 block truncate">
-                    {currentIpo.registrar ? (
-                      currentIpo.registrarUrl ? (
-                        <a
-                          href={currentIpo.registrarUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
-                        >
-                          {currentIpo.registrar} <ExternalLink className="w-3 h-3" />
-                        </a>
-                      ) : (
-                        currentIpo.registrar
-                      )
-                    ) : (
-                      '—'
-                    )}
-                  </span>
-                </div>
-              </div>
+              <dl className="grid grid-cols-2 gap-3 text-xs">
+                {([
+                  ['priceBand', 'Price Band', currentIpo.priceBandMax
+                    ? currentIpo.priceBandMin && currentIpo.priceBandMin !== currentIpo.priceBandMax
+                      ? `₹${currentIpo.priceBandMin} – ₹${currentIpo.priceBandMax}`
+                      : `₹${currentIpo.priceBandMax}`
+                    : undefined],
+                  ['issuePrice', 'Final Issue Price', currentIpo.issuePrice ? `₹${currentIpo.issuePrice}` : undefined],
+                  ['lotSize', 'Lot Size', currentIpo.lotSize ? `${currentIpo.lotSize} shares` : undefined],
+                  ['minInvestment', 'Min. Investment', currentIpo.minInvestment ? `₹${currentIpo.minInvestment.toLocaleString('en-IN')}` : undefined],
+                  ['issueSize', 'Total Issue Size', currentIpo.issueSizeCrores != null ? `₹${currentIpo.issueSizeCrores} Cr` : undefined],
+                  ['faceValue', 'Face Value', currentIpo.faceValue != null ? `₹${currentIpo.faceValue} per share` : undefined],
+                  ['freshIssue', 'Fresh Issue', currentIpo.freshIssueCrores != null ? `₹${currentIpo.freshIssueCrores} Cr` : undefined],
+                  ['offerForSale', 'Offer for Sale (OFS)', currentIpo.ofsCrores != null ? `₹${currentIpo.ofsCrores} Cr` : undefined],
+                  ['listingExchange', 'Listing Exchange', currentIpo.listingExchange],
+                  ['registrar', 'Registrar', currentIpo.registrar],
+                ] satisfies [IssueResearchField, string, string | undefined][]).map(([field, label, providerValue]) => {
+                  const awaitingPrice = field === 'issuePrice' && (currentIpo.status === 'OPEN' || currentIpo.status === 'UPCOMING');
+                  const research = awaitingPrice ? undefined : currentIpo.issueResearch?.[field];
+                  const value = providerValue ?? research?.value ?? (field === 'issuePrice' ? 'Awaiting confirmation' : 'Unavailable');
+                  return (
+                    <div key={field} className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
+                      <dt className="text-slate-500 dark:text-slate-400 text-[10px]">{label}</dt>
+                      <dd className="font-bold text-slate-900 dark:text-white text-xs sm:text-sm mt-0.5 break-words">
+                        {field === 'registrar' && providerValue && currentIpo.registrarUrl ? (
+                          <a href={currentIpo.registrarUrl} target="_blank" rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline">
+                            {value} <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : value}
+                        {!providerValue && research?.approximate && <span className="ml-1.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">Approx. (AI)</span>}
+                      </dd>
+                    </div>
+                  );
+                })}
+              </dl>
             </div>
 
             {/* Quota Structure if available */}
@@ -431,13 +374,24 @@ export default function IpoDetailPage({ params }: PageProps) {
                 About {currentIpo.companyName}
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                {currentIpo.aiDescription || currentIpo.description || ''}
+                {currentIpo.aiDescription || 'Unavailable — source-verified company research is not available for this IPO yet. The scheduled research job will retry.'}
                 {isAboutExpanded && (
                   <span className="block mt-2">
                     Category classification: {currentIpo.category} | Market Status: {currentIpo.status}
                   </span>
                 )}
               </p>
+              {currentIpo.aiResearchSources?.length ? (
+                <ul className="flex flex-wrap gap-2 text-[11px] text-blue-600 dark:text-blue-400">
+                  {currentIpo.aiResearchSources.map((source) => (
+                    <li key={source.url}>
+                      <a href={source.url} target="_blank" rel="noopener noreferrer" className="underline">
+                        {source.title}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
               <button
                 type="button"
                 onClick={() => setIsAboutExpanded(!isAboutExpanded)}
@@ -537,8 +491,19 @@ export default function IpoDetailPage({ params }: PageProps) {
 
                 <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1">
                   <span>Quote Source</span>
-                  <span className="font-numeric">{currentIpo.gmp.source || 'Market Quotes'}</span>
+                  <span className="font-numeric">
+                    {currentIpo.gmp.source === 'IPO Guru' ? (
+                      <a href="https://www.ipoguru.in/" className="underline">IPO Guru</a>
+                    ) : currentIpo.gmp.source || 'Source unavailable'}
+                  </span>
                 </div>
+                {currentIpo.gmp.sourceTimestamp && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Updated {new Intl.DateTimeFormat('en-IN', {
+                      dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata',
+                    }).format(new Date(currentIpo.gmp.sourceTimestamp))} IST
+                  </p>
+                )}
               </div>
             ) : (
               <div className="bg-white dark:bg-[#161f30] p-8 rounded-2xl border border-slate-200/90 dark:border-white/[0.08] shadow-xs text-center space-y-2">
@@ -556,7 +521,9 @@ export default function IpoDetailPage({ params }: PageProps) {
             <div className="rounded-2xl border border-blue-500/30 bg-blue-50 dark:bg-blue-950/30 p-3.5 flex items-start gap-2.5 text-xs text-blue-900 dark:text-blue-300">
               <Info className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400 mt-0.5" />
               <div className="leading-relaxed text-[11px]">
-                GMP quotes are indicators from market desks and are not official exchange prices. Estimated listing price is an estimate and may differ from actual opening auction.
+                GMP reflects unofficial grey market sentiment. We use these quotes in our listing-price
+                analysis, and the actual exchange listing price may differ. See our{' '}
+                <Link href="/terms" className="font-semibold underline">Terms and Conditions</Link>.
               </div>
             </div>
           </div>
@@ -718,91 +685,31 @@ export default function IpoDetailPage({ params }: PageProps) {
 
             {currentIpo.status === 'LISTED' || currentIpo.listing?.listingPrice != null ? (
               <div className="space-y-3">
-                <div className="grid grid-cols-3 gap-2 text-center text-xs font-numeric">
-                  <div className="p-2.5 bg-slate-50 dark:bg-[#121826] rounded-xl">
-                    <span className="text-[10px] text-slate-400 block">Issue Price</span>
-                    <strong className="text-slate-900 dark:text-white text-sm">
-                      {currentIpo.listing?.issuePrice != null
-                        ? `₹${currentIpo.listing.issuePrice}`
-                        : currentIpo.issuePrice != null
-                        ? `₹${currentIpo.issuePrice}`
-                        : '—'}
-                    </strong>
-                  </div>
-
-                  <div className="p-2.5 bg-slate-50 dark:bg-[#121826] rounded-xl">
-                    <span className="text-[10px] text-slate-400 block">Actual Listing Price</span>
-                    <strong className="text-slate-900 dark:text-white text-sm">
-                      {currentIpo.listing?.listingPrice != null ? `₹${currentIpo.listing.listingPrice}` : '—'}
-                    </strong>
-                  </div>
-
-                  <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/40 rounded-xl border border-emerald-200 dark:border-emerald-800/50">
-                    <span className="text-[10px] text-emerald-600 dark:text-emerald-400 block font-bold">Listing Gain</span>
-                    <strong className="text-emerald-600 dark:text-emerald-400 font-black text-sm">
-                      {currentIpo.listing?.gainLossPercent != null
-                        ? `${currentIpo.listing.gainLossPercent >= 0 ? '+' : ''}${currentIpo.listing.gainLossPercent.toFixed(1)}%`
-                        : '—'}
-                    </strong>
-                  </div>
-                </div>
-
-                {/* Live Market Quote */}
-                {currentIpo.marketQuote?.ltp != null && (
-                  <div className="p-3 bg-blue-50/60 dark:bg-blue-950/30 rounded-xl border border-blue-200 dark:border-blue-900/40 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-blue-900 dark:text-blue-300">Live Market Quote</span>
-                      <span className="text-[10px] text-slate-400">Via Upstox Real-Time Feed</span>
+                <dl className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+                  {[
+                    { label: 'Issue Price', result: formatPriceReturn(currentIpo.listing?.issuePrice ?? currentIpo.issuePrice) },
+                    { label: 'Listing Price', result: formatPriceReturn(currentIpo.listing?.listingPrice, currentIpo.listing?.issuePrice ?? currentIpo.issuePrice) },
+                    { label: 'Current Price', result: formatPriceReturn(currentIpo.marketQuote?.ltp, currentIpo.listing?.issuePrice ?? currentIpo.issuePrice) },
+                  ].map(({ label, result }) => (
+                    <div key={label} className="p-2.5 bg-slate-50 dark:bg-[#121826] rounded-xl">
+                      <dt className="ipo-muted">{label}</dt>
+                      <dd className={cn('font-numeric font-semibold text-sm break-words mt-1', result.tone)}>{result.text}</dd>
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs font-numeric">
-                      <div className="p-2 bg-white dark:bg-[#121826] rounded-lg">
-                        <span className="text-[10px] text-slate-400 block">Current Price</span>
-                        <strong className="text-slate-900 dark:text-white text-sm">₹{currentIpo.marketQuote.ltp.toLocaleString('en-IN')}</strong>
-                      </div>
-                      <div className="p-2 bg-white dark:bg-[#121826] rounded-lg">
-                        <span className="text-[10px] text-slate-400 block">Since Listing</span>
-                        <strong className={cn(
-                          'text-sm font-bold',
-                          currentIpo.listing?.listingPrice != null && currentIpo.marketQuote.ltp >= currentIpo.listing.listingPrice
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-rose-600 dark:text-rose-400'
-                        )}>
-                          {currentIpo.listing?.listingPrice != null && currentIpo.listing.listingPrice > 0
-                            ? (() => {
-                                const pct = ((currentIpo.marketQuote.ltp - currentIpo.listing.listingPrice) / currentIpo.listing.listingPrice) * 100;
-                                const formatted = pct % 1 === 0 ? pct.toFixed(0) : pct.toFixed(1);
-                                return `${pct >= 0 ? '+' : ''}${formatted}%`;
-                              })()
-                            : '—'}
-                        </strong>
-                      </div>
-                      <div className="p-2 bg-white dark:bg-[#121826] rounded-lg">
-                        <span className="text-[10px] text-slate-400 block">Today&apos;s Change</span>
-                        <strong className={cn('text-sm font-bold', (currentIpo.marketQuote.changePercent || 0) >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
-                          {currentIpo.marketQuote.changePercent != null ? `${currentIpo.marketQuote.changePercent >= 0 ? '+' : ''}${currentIpo.marketQuote.changePercent.toFixed(2)}%` : '—'}
-                        </strong>
-                      </div>
-                      <div className="p-2 bg-white dark:bg-[#121826] rounded-lg">
-                        <span className="text-[10px] text-slate-400 block">Volume</span>
-                        <strong className="text-slate-900 dark:text-white text-sm">
-                          {currentIpo.marketQuote.volume != null
-                            ? currentIpo.marketQuote.volume >= 10000000
-                              ? `${(currentIpo.marketQuote.volume / 10000000).toFixed(2)} Cr`
-                              : currentIpo.marketQuote.volume >= 100000
-                              ? `${(currentIpo.marketQuote.volume / 100000).toFixed(2)} L`
-                              : currentIpo.marketQuote.volume.toLocaleString('en-IN')
-                            : '—'}
-                        </strong>
-                      </div>
-                    </div>
-                  </div>
+                  ))}
+                </dl>
+                <p className="text-xs ipo-muted">Returns are measured against the final issue price.</p>
+                {currentIpo.marketQuote?.lastUpdated && (
+                  <p className="text-xs ipo-muted">
+                    Current price via {currentIpo.marketQuote.source ?? 'market data'}, saved{' '}
+                    {new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' }).format(new Date(currentIpo.marketQuote.lastUpdated))} IST.
+                  </p>
                 )}
 
                 <div className="grid grid-cols-2 gap-2 text-xs font-numeric">
                   <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
                     <span className="text-[10px] text-slate-400 block">Final GMP Before Listing</span>
                     <strong className="text-slate-900 dark:text-white">
-                      {currentIpo.listing?.finalGmp != null ? `₹${currentIpo.listing.finalGmp}` : '—'}
+                      {lastPreListingGmp(currentIpo).amount != null ? `₹${lastPreListingGmp(currentIpo).amount}` : '—'}
                     </strong>
                   </div>
                   <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">

@@ -130,5 +130,6 @@ In the Google Cloud Console (APIs & Services > Credentials):
 
 ### 4. Background Ingestion Crons
 The Worker entrypoint (`workers/main.ts`) includes native `scheduled` event handling configured via `wrangler.jsonc`:
-- `0 2 * * *` (02:00 UTC) & `0 14 * * *` (14:00 UTC): Full static catalog + dynamic sync.
-- `*/30 * * * *` (Every 30 minutes): Dynamic pricing & GMP sync (automatically skipped when no active Open IPOs exist).
+- `0 */3 * * *` runs a full catalog, GMP, subscription, and company-logo refresh every three hours. Public pages read the latest stored data from Neon.
+- `0 1 * * *` runs company research daily at 06:30 IST. Gemini processes Mainboard before SME, uses saved source material, public filings, or cited web research, and regenerates summaries when the source changes.
+- Set `IPO_ALERTS_INCLUDE_GMP=true` only when your IPO Alerts key includes its GMP add-on.

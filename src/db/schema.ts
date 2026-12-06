@@ -119,6 +119,11 @@ export const ipos = pgTable(
     id: uuid('id').defaultRandom().primaryKey(),
     companyName: varchar('company_name', { length: 255 }).notNull(),
     symbol: varchar('symbol', { length: 50 }),
+    isin: varchar('isin', { length: 20 }),
+    isArchived: boolean('is_archived').default(false).notNull(),
+    currentMarketPrice: numeric('current_market_price', { precision: 10, scale: 2 }),
+    currentGainPct: numeric('current_gain_pct', { precision: 6, scale: 2 }),
+    listingGainPct: numeric('listing_gain_pct', { precision: 6, scale: 2 }),
     slug: varchar('slug', { length: 255 }).notNull().unique(),
     category: ipoCategoryEnum('category').default('UNKNOWN').notNull(),
     status: ipoStatusEnum('status').default('UPCOMING').notNull(),
@@ -236,6 +241,8 @@ export const ipoSubscriptionHistory = pgTable(
     employeeSubscription: numeric('employee_subscription', { precision: 8, scale: 2 }),
     shareholderSubscription: numeric('shareholder_subscription', { precision: 8, scale: 2 }),
     totalSubscription: numeric('total_subscription', { precision: 8, scale: 2 }).notNull(),
+    sharesOffered: integer('shares_offered'),
+    sharesBid: integer('shares_bid'),
     fetchedTimestamp: timestamp('fetched_timestamp', { withTimezone: true })
       .defaultNow()
       .notNull(),

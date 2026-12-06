@@ -5,14 +5,19 @@ import {
 } from './types';
 import { IpoAlertsProviderAdapter } from './adapters/ipo-alerts';
 import { IpoGuruProviderAdapter } from './adapters/ipo-guru';
+import { IpoGmp247ProviderAdapter } from './adapters/ipogmp247';
 import { UpstoxIpoProviderAdapter } from './adapters/upstox';
 import { saveIngestionDataToNeon, recordIngestionFailureLog } from './storage';
 import { usageTracker, ProviderUsageReport } from './usage-tracker';
 import { recalculateAllIpoActionScores } from '@/lib/services/ipo-action-engine';
 import { db, isDatabaseConfigured } from '@/db';
-import { ipos } from '@/db/schema';
-import { eq, or } from 'drizzle-orm';
+import { ipos, ipoDates } from '@/db/schema';
+import { and, eq, gte, lte, or } from 'drizzle-orm';
 import { cleanupExpiredIpoData } from '@/lib/data/retention';
+import { getDaysPriorIST, getISTDateString } from '@/lib/data/ipos';
+import { saveMarketQuoteSnapshot } from '@/lib/data/market-quote-snapshot';
+import { getBulkMarketQuotes } from '@/lib/services/upstox-quotes';
+import { getActiveUpstoxToken } from '@/lib/services/upstox-token';
 
 export interface QuotaLockoutInfo {
   providerId: string;
@@ -22,8 +27,9 @@ export interface QuotaLockoutInfo {
 }
 
 export interface IngestionOptions {
-  mode?: 'full' | 'static' | 'dynamic' | 'cleanup';
+  mode?: 'full' | 'static' | 'dynamic' | 'cleanup' | 'gmp' | 'cmp';
   resetQuotaBeforeRun?: boolean;
+  useReservedQuota?: boolean;
 }
 
 /**
@@ -47,11 +53,13 @@ export interface IngestionOptions {
 export class FallbackProviderService {
   private readonly ipoAlerts: IpoAlertsProviderAdapter;
   private readonly ipoGuru: IpoGuruProviderAdapter;
+  private readonly ipogmp247: IpoGmp247ProviderAdapter;
   private readonly upstox: UpstoxIpoProviderAdapter;
 
   constructor() {
     this.ipoAlerts = new IpoAlertsProviderAdapter();
     this.ipoGuru = new IpoGuruProviderAdapter();
+    this.ipogmp247 = new IpoGmp247ProviderAdapter();
     this.upstox = new UpstoxIpoProviderAdapter();
   }
 
@@ -84,7 +92,7 @@ export class FallbackProviderService {
     date: string;
     providers: Record<string, ProviderUsageReport>;
   } {
-    return usageTracker.getUsageReport('ipo_alerts, ipo_guru');
+    return usageTracker.getUsageReport('ipo_alerts, ipo_guru, ipogmp247');
   }
 
   /**
@@ -159,12 +167,61 @@ export class FallbackProviderService {
     // --------------------------------------------------------------------------
     const shouldRunAlerts = mode === 'full' || mode === 'static';
 
-    if (shouldRunAlerts && this.ipoAlerts.isConfigured() && usageTracker.hasQuota(this.ipoAlerts.providerId)) {
+    // Upstox is the primary lifecycle/detail feed when explicitly enabled.
+    if (shouldRunAlerts && this.upstox.isConfigured() && usageTracker.hasQuota(this.upstox.providerId, options?.useReservedQuota === true)) {
+      try {
+        const iposList = await this.upstox.fetchIpos();
+        const subscriptionData = await this.upstox.fetchSubscriptionData();
+        const saveResult = await saveIngestionDataToNeon({ providerId: this.upstox.providerId, providerName: this.upstox.providerName, ipos: iposList, gmpData: [], subscriptionData, fetchedAt });
+        if (saveResult.savedToDatabase) {
+          succeededProviders.push(this.upstox.providerId);
+          totalRecordsProcessed = Math.max(totalRecordsProcessed, saveResult.iposProcessed);
+          detailsMap.upstox = { status: 'success', recordsProcessed: saveResult.iposProcessed, subscriptionCount: subscriptionData.length };
+        } else {
+          failedProviders.push(this.upstox.providerId);
+          detailsMap.upstox = { status: 'storage_failed' };
+        }
+      } catch (err) {
+        const limited = err instanceof ProviderQuotaExceededError;
+        if (limited) this.lockProvider(this.upstox.providerId, err.resetAt, err.message);
+        failedProviders.push(this.upstox.providerId);
+        detailsMap.upstox = { status: 'error', error: err instanceof Error ? err.message : String(err) };
+        await recordIngestionFailureLog({ providerId: this.upstox.providerId, providerName: this.upstox.providerName, error: err instanceof Error ? err.message : String(err), statusCode: limited ? err.statusCode : 500, rateLimited: limited, attemptedAt: fetchedAt });
+      }
+    } else if (shouldRunAlerts) {
+      detailsMap.upstox = { status: 'skipped', reason: !this.upstox.isConfigured() ? 'Access token not configured or provider disabled' : 'Quota lockout active' };
+    }
+
+    // IPOGMP247 is used only for mainboard basic catalog/timeline fields.
+    if (shouldRunAlerts && this.ipogmp247.isConfigured() && usageTracker.hasQuota(this.ipogmp247.providerId, options?.useReservedQuota === true)) {
+      try {
+        const iposList = await this.ipogmp247.fetchIpos();
+        const saveResult = await saveIngestionDataToNeon({ providerId: this.ipogmp247.providerId, providerName: this.ipogmp247.providerName, ipos: iposList, gmpData: [], subscriptionData: [], fetchedAt });
+        if (saveResult.savedToDatabase) {
+          succeededProviders.push(this.ipogmp247.providerId);
+          totalRecordsProcessed = Math.max(totalRecordsProcessed, saveResult.iposProcessed);
+          detailsMap.ipogmp247 = { status: 'success', recordsProcessed: saveResult.iposProcessed, scope: 'MAINBOARD_BASIC' };
+        } else {
+          failedProviders.push(this.ipogmp247.providerId);
+          detailsMap.ipogmp247 = { status: 'storage_failed' };
+        }
+      } catch (err) {
+        const limited = err instanceof ProviderQuotaExceededError;
+        if (limited) this.lockProvider(this.ipogmp247.providerId, err.resetAt, err.message);
+        failedProviders.push(this.ipogmp247.providerId);
+        detailsMap.ipogmp247 = { status: 'error', error: err instanceof Error ? err.message : String(err) };
+        await recordIngestionFailureLog({ providerId: this.ipogmp247.providerId, providerName: this.ipogmp247.providerName, error: err instanceof Error ? err.message : String(err), statusCode: limited ? err.statusCode : 500, rateLimited: limited, attemptedAt: fetchedAt });
+      }
+    } else if (shouldRunAlerts) {
+      detailsMap.ipogmp247 = { status: 'skipped', reason: !this.ipogmp247.isConfigured() ? 'API key not configured' : 'Quota lockout active' };
+    }
+
+    if (shouldRunAlerts && this.ipoAlerts.isConfigured() && usageTracker.hasQuota(this.ipoAlerts.providerId, options?.useReservedQuota === true)) {
       try {
         const [iposList, gmpData, subscriptionData] = await Promise.all([
           this.ipoAlerts.fetchIpos(),
-          this.ipoAlerts.fetchGmpData(),
-          this.ipoAlerts.fetchSubscriptionData(),
+          Promise.resolve([]),
+          mode === 'static' ? Promise.resolve([]) : this.ipoAlerts.fetchSubscriptionData(),
         ]);
 
         if (iposList && iposList.length > 0) {
@@ -179,11 +236,15 @@ export class FallbackProviderService {
 
           if (saveResult.savedToDatabase) {
             succeededProviders.push(this.ipoAlerts.providerId);
-            totalRecordsProcessed += iposList.length;
+            totalRecordsProcessed += saveResult.iposProcessed;
             detailsMap.ipoAlerts = {
               status: 'success',
-              recordsProcessed: iposList.length,
+              recordsProcessed: saveResult.iposProcessed,
             };
+          } else {
+            failedProviders.push(this.ipoAlerts.providerId);
+            detailsMap.ipoAlerts = { status: 'storage_failed', reason: 'Unable to save provider data to Neon' };
+            console.warn('[Ingestion] Neon write failed for ipoAlerts');
           }
         } else {
           failedProviders.push(this.ipoAlerts.providerId);
@@ -240,11 +301,11 @@ export class FallbackProviderService {
     // --------------------------------------------------------------------------
     // 2. EXECUTE IPO GURU (Active Provider - Static, Dynamic, or Full mode)
     // --------------------------------------------------------------------------
-    if (this.ipoGuru.isConfigured() && usageTracker.hasQuota(this.ipoGuru.providerId)) {
+    if (this.ipoGuru.isConfigured() && usageTracker.hasQuota(this.ipoGuru.providerId, options?.useReservedQuota === true)) {
       try {
-        const fetchIposPromise = mode === 'dynamic' ? Promise.resolve([]) : this.ipoGuru.fetchIpos();
-        const fetchGmpPromise = mode === 'static' ? Promise.resolve([]) : this.ipoGuru.fetchGmpData();
-        const fetchSubPromise = mode === 'static' ? Promise.resolve([]) : this.ipoGuru.fetchSubscriptionData();
+        const fetchIposPromise = mode === 'dynamic' || mode === 'gmp' ? Promise.resolve([]) : this.ipoGuru.fetchIpos();
+        const fetchGmpPromise = mode === 'static' || mode === 'full' ? Promise.resolve([]) : this.ipoGuru.fetchGmpData();
+        const fetchSubPromise = mode === 'static' || mode === 'gmp' ? Promise.resolve([]) : this.ipoGuru.fetchSubscriptionData();
 
         const [iposList, gmpData, subscriptionData] = await Promise.all([
           fetchIposPromise,
@@ -266,13 +327,17 @@ export class FallbackProviderService {
 
           if (saveResult.savedToDatabase) {
             succeededProviders.push(this.ipoGuru.providerId);
-            totalRecordsProcessed = Math.max(totalRecordsProcessed, iposList.length || gmpData.length || subscriptionData.length);
+            totalRecordsProcessed = Math.max(totalRecordsProcessed, saveResult.iposProcessed);
             detailsMap.ipoGuru = {
               status: 'success',
-              recordsProcessed: iposList.length,
+              recordsProcessed: saveResult.iposProcessed,
               gmpCount: gmpData.length,
               subsCount: subscriptionData.length,
             };
+          } else {
+            failedProviders.push(this.ipoGuru.providerId);
+            detailsMap.ipoGuru = { status: 'storage_failed', reason: 'Unable to save provider data to Neon' };
+            console.warn('[Ingestion] Neon write failed for ipoGuru');
           }
         } else {
           failedProviders.push(this.ipoGuru.providerId);
@@ -327,6 +392,23 @@ export class FallbackProviderService {
     // --------------------------------------------------------------------------
     // 3. POST-INGESTION ACTION SCORE RECALCULATION & RESULT SYNTHESIS
     // --------------------------------------------------------------------------
+    if (mode === 'cmp' && isDatabaseConfigured() && getActiveUpstoxToken()) {
+      try {
+        const today = getISTDateString(fetchedAt);
+        const listings = await db
+          .select({ id: ipos.id, symbol: ipos.symbol, companyName: ipos.companyName, isin: ipos.isin })
+          .from(ipos)
+          .innerJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
+          .where(and(gte(ipoDates.listingDate, getDaysPriorIST(today, 90)), lte(ipoDates.listingDate, today)));
+        const quotes = await getBulkMarketQuotes(listings.map((item) => ({ ...item, symbol: item.symbol ?? '' })));
+        await saveMarketQuoteSnapshot(quotes);
+        if (quotes.size) succeededProviders.push(this.upstox.providerId);
+      } catch (error) {
+        console.warn('[Ingestion] Market quote refresh failed:', error);
+        failedProviders.push(this.upstox.providerId);
+      }
+    }
+
     if (succeededProviders.length > 0) {
       recalculateAllIpoActionScores().catch((err) =>
         console.warn('[ActionEngine] Post-ingestion recalculation error:', err)

@@ -1,5 +1,6 @@
 'use client';
 
+import { InlineSelect } from '@/components/ui/InlineSelect';
 import React, { useState, useEffect } from 'react';
 import {
   User,
@@ -51,7 +52,7 @@ export function SettingsView() {
 
   // Preferences & Auth State (Deterministic initial values to prevent hydration mismatch)
   const [defaultSegment, setDefaultSegment] = useState<'All' | 'Mainboard' | 'SME'>('All');
-  const [defaultIpoTab, setDefaultIpoTab] = useState<'Current IPO' | 'Upcoming IPO' | 'Past IPO'>('Current IPO');
+  const [defaultIpoTab, setDefaultIpoTab] = useState<'Current IPO' | 'Upcoming IPO' | 'Closed IPO' | 'Past IPO'>('Current IPO');
   const [authToast, setAuthToast] = useState<string | null>(null);
 
   // User Auth State
@@ -73,7 +74,7 @@ export function SettingsView() {
         }
 
         const savedTab = localStorage.getItem('ipo_pref_default_tab');
-        if (savedTab === 'Current IPO' || savedTab === 'Upcoming IPO' || savedTab === 'Past IPO') {
+        if (savedTab === 'Current IPO' || savedTab === 'Upcoming IPO' || savedTab === 'Closed IPO' || savedTab === 'Past IPO') {
           setDefaultIpoTab(savedTab);
         } else if (savedTab === 'Upcoming') {
           setDefaultIpoTab('Upcoming IPO');
@@ -238,7 +239,7 @@ export function SettingsView() {
   };
 
   // Default Tab Change Handler
-  const handleIpoTabChange = (t: 'Current IPO' | 'Upcoming IPO' | 'Past IPO') => {
+  const handleIpoTabChange = (t: 'Current IPO' | 'Upcoming IPO' | 'Closed IPO' | 'Past IPO') => {
     setDefaultIpoTab(t);
     try {
       localStorage.setItem('ipo_pref_default_tab', t);
@@ -386,7 +387,7 @@ export function SettingsView() {
   });
 
   return (
-    <div className="space-y-4">
+    <div className="settings-view space-y-4">
       {/* Toast Feedback */}
       {authToast && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 dark:bg-white/95 text-white dark:text-slate-900 text-xs font-semibold px-4 py-2.5 rounded-full shadow-xl backdrop-blur-md transition-all">
@@ -529,18 +530,8 @@ export function SettingsView() {
                 </div>
 
                 <div className="relative">
-                  <select
-                    value={defaultIpoTab}
-                    onChange={(e) =>
-                      handleIpoTabChange(e.target.value as 'Current IPO' | 'Upcoming IPO' | 'Past IPO')
-                    }
-                    className="appearance-none bg-slate-50 dark:bg-[#111827] border border-slate-200 dark:border-white/[0.1] text-xs font-semibold text-slate-800 dark:text-slate-200 rounded-xl py-1.5 pl-3 pr-8 focus:outline-none focus:border-blue-500 cursor-pointer"
-                  >
-                    <option value="Current IPO">Current IPO</option>
-                    <option value="Upcoming IPO">Upcoming IPO</option>
-                    <option value="Past IPO">Past IPO</option>
-                  </select>
-                  <ChevronRight className="w-4 h-4 text-slate-400 absolute right-2 top-1/2 -translate-y-1/2 rotate-90 pointer-events-none" />
+                  <InlineSelect label="Default IPO tab" value={defaultIpoTab} onChange={handleIpoTabChange}
+                    options={(['Current IPO', 'Closed IPO', 'Upcoming IPO', 'Past IPO'] as const).map((tab) => ({ value: tab, label: tab }))} />
                 </div>
               </div>
             </div>

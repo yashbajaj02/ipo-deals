@@ -72,9 +72,22 @@ export default function TermsPage() {
               </p>
               <ul className="list-disc pl-5 space-y-1 text-slate-600 dark:text-slate-300">
                 <li>Data feeds may experience transmission delays, temporary interruptions, or inaccuracies.</li>
-                <li>GMP estimates and subscription tallies reflect unofficial market sentiment and change dynamically.</li>
+                <li>Subscription tallies may change as new figures are reported.</li>
                 <li>Users are strongly advised to independently verify critical information with official offer documents (RHP/DRHP) filed with SEBI and stock exchanges.</li>
               </ul>
+            </section>
+
+            <section className="space-y-2">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                Grey Market Premium (GMP) and Listing Estimates
+              </h2>
+              <p>
+                IPO Deals uses third-party GMP quotes from IPO Guru and, where available, IPO Alerts as inputs to our analysis.
+                GMP reflects unofficial grey market sentiment and can change between updates.
+                When we calculate an estimated listing price, we add the quoted GMP to the upper
+                end of the IPO price band. The actual exchange listing price may differ, and these
+                estimates are provided for informational purposes only.
+              </p>
             </section>
 
             {/* Section 3 */}

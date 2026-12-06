@@ -6,7 +6,7 @@ import openNextHandler from '../.open-next/worker.js';
 export * from '../.open-next/worker.js';
 
 export * from './schedule';
-import { determineScheduledMode, ScheduledEvent, ScheduledMode } from './schedule';
+import { determineScheduledMode, ScheduledEvent } from './schedule';
 
 export interface ExecutionContext {
   waitUntil(promise: Promise<unknown>): void;
@@ -17,10 +17,20 @@ export interface WorkerEnv {
   CRON_SECRET?: string;
   DATABASE_URL?: string;
   IPO_ALERTS_KEY?: string;
+  IPO_GMP_247?: string;
+  IPOGMP247_API_URL?: string;
+  FINHUB_API_KEY?: string;
   IPO_GURU_KEY?: string;
   UPSTOX_ANALYTICS_TOKEN?: string;
+  UPSTOX_API_KEY?: string;
+  UPSTOX_API_SECRET?: string;
+  UPSTOX_REDIRECT_URI?: string;
+  UPSTOX_ACCESS_TOKEN?: string;
+  UPSTOX_ADMIN_SECRET?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GEMINI_API_KEY?: string;
+  GROQ_API_KEY?: string;
+  GROQ_API_KEY_FALLBACK?: string;
   PAN_ENCRYPTION_KEY?: string;
   [key: string]: unknown;
 }
@@ -28,13 +38,8 @@ export interface WorkerEnv {
 /**
  * Handle Cloudflare Scheduled (Cron) Events.
  *
- * Supported crons & schedule evaluation:
- * - Single cron trigger: "*\/30 * * * *"
- * - Evaluated against scheduled UTC time:
- *   - At 02:00 UTC -> full static + dynamic sync
- *   - At 14:00 UTC -> full static + dynamic sync
- *   - All other 30-minute intervals -> dynamic pricing/GMP sync
- * - Also supports legacy/test cron representations ("0 2 * * *", "0 14 * * *", "cleanup", "test")
+ * Market data refreshes every three hours, with a separate daily company research run.
+ * Legacy and test cron events are mapped in schedule.ts.
  *
  * Dispatches an in-process request directly to the Next.js internal /api/ingest/trigger route,
  * preserving CRON_SECRET authentication and all provider fallback/retention logic
@@ -82,7 +87,11 @@ const workerHandler = {
 
   async scheduled(event: ScheduledEvent, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
-      handleScheduledEvent(event, env, ctx).catch((err) => {
+      handleScheduledEvent(event, env, ctx).then((response) => {
+        if (!response.ok) {
+          console.error(`[Worker Scheduled] ${event.cron} failed with HTTP ${response.status}`);
+        }
+      }).catch((err) => {
         console.error('[Worker Scheduled Error]:', err);
       })
     );

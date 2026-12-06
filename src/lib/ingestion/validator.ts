@@ -340,6 +340,18 @@ export function validateIpoPayload(
     };
   }
 
+  let logoUrl: string | undefined;
+  if (incoming.logoUrl?.trim()) {
+    try {
+      const url = new URL(incoming.logoUrl.trim());
+      if (url.protocol === 'https:' || url.protocol === 'http:') {
+        logoUrl = url.href;
+      }
+    } catch {
+      warnings.push('Invalid company logo URL');
+    }
+  }
+
   const sanitizedData: NormalizedIpoPayload = {
     companyName,
     symbol: incoming.symbol?.trim() || undefined,
@@ -360,7 +372,13 @@ export function validateIpoPayload(
     rhpUrl: incoming.rhpUrl?.trim() || undefined,
     listingExchange: incoming.listingExchange?.trim() || undefined,
     registrar: incoming.registrar?.trim() || undefined,
+    registrarUrl: incoming.registrarUrl?.trim() || undefined,
+    logoUrl,
+    description: incoming.description?.trim() || undefined,
+    strengths: incoming.strengths,
+    risks: incoming.risks,
     listingPrice: incoming.listingPrice,
+    currentPrice: incoming.currentPrice != null && Number.isFinite(incoming.currentPrice) && incoming.currentPrice > 0 ? incoming.currentPrice : undefined,
     dates: sanitizedDates,
   };
 
@@ -381,6 +399,9 @@ export function validateGmpPayload(gmp: NormalizedGmpPayload): ValidationResult<
 
   if (!gmp.companySlug) {
     errors.push('Missing companySlug in GMP payload');
+  }
+  if (!Number.isFinite(gmp.sourceTimestamp.getTime())) {
+    errors.push('Invalid GMP source timestamp');
   }
 
   if (isNaN(gmp.gmpAmount) || !isFinite(gmp.gmpAmount)) {
@@ -414,6 +435,9 @@ export function validateSubscriptionPayload(
 
   if (!sub.companySlug) {
     errors.push('Missing companySlug in subscription payload');
+  }
+  if (!Number.isFinite(sub.snapshotTimestamp.getTime())) {
+    errors.push('Invalid subscription timestamp');
   }
 
   if (isNaN(sub.totalSubscription) || sub.totalSubscription < 0 || !isFinite(sub.totalSubscription)) {

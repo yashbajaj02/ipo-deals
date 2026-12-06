@@ -4,7 +4,7 @@ export interface ScheduledEvent {
   scheduledTime: number;
 }
 
-export type ScheduledMode = 'full' | 'static' | 'dynamic' | 'cleanup';
+export type ScheduledMode = 'full' | 'static' | 'dynamic' | 'cleanup' | 'research' | 'gmp' | 'cmp' | 'lifecycle';
 
 export interface ScheduledEvaluation {
   mode: ScheduledMode;
@@ -20,6 +20,7 @@ export interface ScheduledEvaluation {
  * - At 02:00 UTC window (01:55 - 02:20 UTC) -> 'full' ingestion mode
  * - At 14:00 UTC window (13:55 - 14:20 UTC) -> 'full' ingestion mode
  * - Every other 30-minute execution -> 'dynamic' ingestion mode
+ * - 04:00, 08:00, 12:00 and 16:00 UTC -> 'gmp' snapshot mode
  * - Legacy cron pattern overrides and cleanup are preserved
  */
 export function determineScheduledMode(event: ScheduledEvent): ScheduledEvaluation {
@@ -38,7 +39,16 @@ export function determineScheduledMode(event: ScheduledEvent): ScheduledEvaluati
 
   if (cron === 'test' || cron === 'cleanup') {
     mode = 'cleanup';
+  } else if (cron === '15 1 * * *') {
+    mode = 'research';
+  } else if (['0 4 * * *', '0 8 * * *', '0 12 * * *', '0 16 * * *'].includes(cron)) {
+    mode = 'gmp';
+  } else if (cron === '35 18 * * *') {
+    mode = 'lifecycle';
+  } else if (cron === '15 10 * * 1-5') {
+    mode = 'cmp';
   } else if (
+    cron === '0 1 * * *' ||
     cron === '0 2 * * *' ||
     cron === '0 14 * * *' ||
     cron === '0 2,14 * * *' ||

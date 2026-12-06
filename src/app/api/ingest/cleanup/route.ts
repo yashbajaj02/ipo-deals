@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { cleanupExpiredIpoData } from '@/lib/data/retention';
+import { cleanupExpiredIpoData, LISTED_IPO_RETENTION_DAYS } from '@/lib/data/retention';
 
 function authenticateRequest(req: NextRequest): boolean {
   const cronSecret = process.env.CRON_SECRET;
@@ -32,7 +32,7 @@ export async function GET(req: NextRequest) {
   }
 
   const searchParams = req.nextUrl.searchParams;
-  const retentionDays = searchParams.get('days') ? Number(searchParams.get('days')) : 7;
+  const retentionDays = searchParams.get('days') ? Number(searchParams.get('days')) : LISTED_IPO_RETENTION_DAYS;
   const asOfDate = searchParams.get('asOfDate') || undefined;
 
   const result = await cleanupExpiredIpoData({
@@ -63,7 +63,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const result = await cleanupExpiredIpoData({
-      retentionDays: body.retentionDays ?? 7,
+      retentionDays: body.retentionDays ?? LISTED_IPO_RETENTION_DAYS,
       asOfDate: body.asOfDate,
       dryRun: false,
     });

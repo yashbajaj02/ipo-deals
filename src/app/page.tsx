@@ -6,7 +6,7 @@
  * ==============================================================================
  * Clean, high-density mobile interface with:
  * - Header: [Category Title] + Filter (SlidersHorizontal) + Search
- * - Tabs: Upcoming | Open/Closed | Allotted/Listed
+ * - Tabs: Upcoming | Current | Closed | Past
  * - Compact IPO cards with OPEN status, same-design action pill, & 3-column stats
  * - Card clicks directly to comprehensive details (/ipos/[slug])
  * - System Default / Light / Dark theme preference switcher in Settings
@@ -15,26 +15,39 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
 import Link from 'next/link';
+import { MarketPulse } from '@/components/ipo/MarketPulse';
+import { searchIpos } from '@/lib/ipo-search';
+import { uniqueIpoOfferings } from '@/lib/unique-ipo-offerings';
+import { useIpoWatchlist } from '@/lib/use-ipo-watchlist';
 import { IpoCard } from '@/components/ipo/IpoCard';
 import { BottomNav, TabType } from '@/components/layout/BottomNav';
 import { SettingsView } from '@/components/settings/SettingsView';
-import { IpoItem } from '@/types/ipo';
+import type { IpoFeedStage, IpoItem } from '@/types/ipo';
 import { AllotmentIpoSummary } from '@/lib/data/ipos';
+import { InlineSelect } from '@/components/ui/InlineSelect';
 import { ThemeToggle } from '@/components/ui/ThemeToggle';
 import {
   TrendingUp,
   Search,
   X,
   FileQuestion,
-  CheckCircle2,
-  Clock,
+  Bookmark,
+  ArrowUpRight,
+  Landmark,
   RefreshCw,
-  ChevronDown,
 } from 'lucide-react';
 import { cn, compareIpoByDateAsc } from '@/lib/utils';
 
 export type CategoryFilterType = 'MAINBOARD' | 'SME' | 'ALL';
-export type LifecycleTab = 'UPCOMING' | 'OPEN_CLOSED' | 'LISTED';
+
+const lifecycleTabs = [
+  { id: 'UPCOMING', label: 'Upcoming' },
+  { id: 'CURRENT', label: 'Current' },
+  { id: 'CLOSED', label: 'Closed' },
+  { id: 'PAST', label: 'Listed IPOs' },
+] as const;
+
+
 
 export default function HomePage() {
   // Bottom Navigation tab: 'ipos' (default) | 'allotment' | 'settings'
@@ -42,10 +55,13 @@ export default function HomePage() {
 
   // Category Filter: Mainboard (Default) | SME | All
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilterType>('MAINBOARD');
-  const [categoryModalOpen, setCategoryModalOpen] = useState<boolean>(false);
+  const { saved, toggle } = useIpoWatchlist();
+  const [savedOnly, setSavedOnly] = useState(false);
+  const [sortOrder, setSortOrder] = useState('schedule');
 
-  // Lifecycle Subtabs: Upcoming | Open/Closed (Default) | Allotted/Listed
-  const [activeSubTab, setActiveSubTab] = useState<LifecycleTab>('OPEN_CLOSED');
+
+  // Lifecycle Subtabs: Upcoming | Current (Default) | Closed | Past
+  const [activeSubTab, setActiveSubTab] = useState<IpoFeedStage>('CURRENT');
 
   // Sync client-only state from URL params and localStorage after mount
   useEffect(() => {
@@ -62,9 +78,10 @@ export default function HomePage() {
         else if (savedSeg === 'All') setCategoryFilter('ALL');
 
         const savedTab = localStorage.getItem('ipo_pref_default_tab');
-        if (savedTab === 'Upcoming') setActiveSubTab('UPCOMING');
-        else if (savedTab === 'Listed') setActiveSubTab('LISTED');
-        else if (savedTab === 'Current IPO') setActiveSubTab('OPEN_CLOSED');
+        if (savedTab === 'Upcoming' || savedTab === 'Upcoming IPO') setActiveSubTab('UPCOMING');
+        else if (savedTab === 'Listed' || savedTab === 'Past IPO') setActiveSubTab('PAST');
+        else if (savedTab === 'Closed IPO') setActiveSubTab('CLOSED');
+        else if (savedTab === 'Current IPO') setActiveSubTab('CURRENT');
       } catch {}
     });
   }, []);
@@ -113,36 +130,27 @@ export default function HomePage() {
   }>({ mainboard: [], sme: [], all: [] });
   const [allotmentLoading, setAllotmentLoading] = useState<boolean>(true);
   const [allotmentSymbol, setAllotmentSymbol] = useState<string>('');
-  const [allotmentIdType, setAllotmentIdType] = useState<'PAN' | 'APP' | 'DP'>('PAN');
-  const [allotmentQuery, setAllotmentQuery] = useState<string>('');
-  const [allotmentResult, setAllotmentResult] = useState<{
-    searched: boolean;
-    status: 'FINALIZED' | 'PENDING';
-    company: string;
-    slug?: string;
-    registrar: string;
-    allotmentDate: string;
-    refundDate: string;
-    queryId: string;
-    idType: 'PAN' | 'APP' | 'DP';
-  } | null>(null);
-
   // Real Database IPOs State (Main Catalog for Current/Upcoming/Past)
   const [iposData, setIposData] = useState<IpoItem[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
-  // Load real Neon DB data for catalog
+  const [ipoLoadError, setIpoLoadError] = useState(false);
+
+  async function fetchCatalog() {
+    const res = await fetch('/api/ipos');
+    if (!res.ok) throw new Error('Unable to load IPOs');
+    const json = await res.json();
+    if (!json.success || !Array.isArray(json.data)) throw new Error('Invalid IPO response');
+    return json.data as IpoItem[];
+  }
+
   const loadDatabaseIpos = async () => {
+    setIsLoading(true);
+    setIpoLoadError(false);
     try {
-      const res = await fetch('/api/ipos');
-      if (res.ok) {
-        const json = await res.json();
-        if (json.data && Array.isArray(json.data)) {
-          setIposData(json.data);
-        }
-      }
-    } catch (err) {
-      console.warn('Error fetching IPO records:', err);
+      setIposData(await fetchCatalog());
+    } catch {
+      setIpoLoadError(true);
     } finally {
       setIsLoading(false);
     }
@@ -152,19 +160,12 @@ export default function HomePage() {
     let isMounted = true;
     async function initFetch() {
       try {
-        const res = await fetch('/api/ipos');
-        if (res.ok) {
-          const json = await res.json();
-          if (json.data && Array.isArray(json.data) && isMounted) {
-            setIposData(json.data);
-          }
-        }
-      } catch (err) {
-        console.warn('Initial fetch error:', err);
+        const data = await fetchCatalog();
+        if (isMounted) setIposData(data);
+      } catch {
+        if (isMounted) setIpoLoadError(true);
       } finally {
-        if (isMounted) {
-          setIsLoading(false);
-        }
+        if (isMounted) setIsLoading(false);
       }
     }
     initFetch();
@@ -183,10 +184,15 @@ export default function HomePage() {
         if (res.ok) {
           const json = await res.json();
           if (json.data && isMounted) {
-            setAllotmentIpos(json.data);
-            if (json.data.all && json.data.all.length > 0) {
-              setAllotmentSymbol((prev) => prev || json.data.all[0].symbol || json.data.all[0].slug);
-            }
+            const rows = Array.isArray(json.data.all) ? json.data.all as AllotmentIpoSummary[] : [];
+            const all = uniqueIpoOfferings(rows, (ipo) =>
+              3 * Number(Boolean(ipo.registrarUrl)) + Number(Boolean(ipo.registrar)) + Number(Boolean(ipo.logoUrl)));
+            setAllotmentIpos({
+              all,
+              mainboard: all.filter((ipo) => ipo.category === 'MAINBOARD'),
+              sme: all.filter((ipo) => ipo.category === 'SME'),
+            });
+            if (all[0]) setAllotmentSymbol((prev) => prev || all[0].slug);
           }
         }
       } catch (err) {
@@ -205,134 +211,65 @@ export default function HomePage() {
   }, []);
 
 
-  // Filter IPOs according to Category, Subtab, and Search Query
+  const catalogIpos = useMemo(() => uniqueIpoOfferings(iposData, (ipo) =>
+    Number(Boolean(ipo.logoUrl)) + 2 * Number(Boolean(ipo.gmp)) +
+    2 * Number(Boolean(ipo.subscription)) + Number(Boolean(ipo.registrarUrl))
+  ), [iposData]);
+
+  const searching = searchOpen && searchQuery.trim().length > 0;
+  const searchResults = useMemo(() => searching ? searchIpos(catalogIpos, searchQuery) : [], [catalogIpos, searchQuery, searching]);
+
   const processedIpos = useMemo(() => {
-    const result = iposData.filter((ipo) => {
-      // 1. Category Filter
-      if (categoryFilter === 'MAINBOARD' && ipo.category === 'SME') return false;
-      if (categoryFilter === 'SME' && ipo.category !== 'SME') return false;
-
-      // 2. Lifecycle Subtab
-      if (activeSubTab === 'UPCOMING') {
-        if (ipo.status !== 'UPCOMING') return false;
-      } else if (activeSubTab === 'OPEN_CLOSED') {
-        // Show active OPEN offerings as well as post-issue CLOSED offerings awaiting allotment/listing
-        if (ipo.status !== 'OPEN' && ipo.status !== 'CLOSED') return false;
-      } else if (activeSubTab === 'LISTED') {
-        // Show offerings whose lifecycle status is LISTED
-        if (ipo.status !== 'LISTED') return false;
-      }
-
-      // 3. Search query filter
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const matchName = ipo.companyName.toLowerCase().includes(q);
-        const matchSymbol = ipo.symbol.toLowerCase().includes(q);
-        if (!matchName && !matchSymbol) return false;
-      }
-
-      return true;
+    const result = (savedOnly ? iposData : catalogIpos).filter((ipo) => {
+      if (savedOnly) return saved.has(ipo.slug);
+      return (categoryFilter === 'ALL' || ipo.category === categoryFilter) && ipo.feedStage === activeSubTab;
     });
 
-    // For Past / Listed IPOs, sort by listing date descending (most recently listed first)
-    if (activeSubTab === 'LISTED') {
-      return [...result].sort((a, b) => {
-        const dateA = a.dates?.listingDate || a.dates?.offerEndDate || '';
-        const dateB = b.dates?.listingDate || b.dates?.offerEndDate || '';
-        if (dateA && dateB) {
-          const diff = dateB.localeCompare(dateA);
-          if (diff !== 0) return diff;
-        } else if (dateB && !dateA) {
-          return 1;
-        } else if (dateA && !dateB) {
-          return -1;
-        }
-        return a.companyName.localeCompare(b.companyName);
+    if (sortOrder === 'gmp' || sortOrder === 'subscription') {
+      const value = (ipo: IpoItem) => sortOrder === 'gmp' ? ipo.gmp?.percentage : ipo.subscription?.total;
+      return result.sort((a, b) => {
+        const left = value(a);
+        const right = value(b);
+        if (left == null) return right == null ? compareIpoByDateAsc(a, b) : 1;
+        if (right == null) return -1;
+        return right - left || compareIpoByDateAsc(a, b);
       });
     }
-
-    // Sort order: OPEN first, then UPCOMING, then CLOSED, then by date
-    const statusPriority: Record<string, number> = {
-      OPEN: 0,
-      UPCOMING: 1,
-      CLOSED: 2,
-    };
-
-    return [...result].sort((a, b) => {
-      const pDiff = (statusPriority[a.status] ?? 99) - (statusPriority[b.status] ?? 99);
-      if (pDiff !== 0) return pDiff;
-      return compareIpoByDateAsc(a, b);
-    });
-  }, [iposData, categoryFilter, activeSubTab, searchQuery]);
-
-  // Handle Allotment Status Check (from recent 7-day allotment window)
-  const handleCheckAllotment = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!allotmentQuery.trim() || allotmentIpos.all.length === 0) return;
-
-    const matchedIpo =
-      allotmentIpos.all.find(
-        (i) => i.symbol === allotmentSymbol || i.slug === allotmentSymbol
-      ) || allotmentIpos.all[0];
-    if (!matchedIpo) return;
-
-    const isFinalized = matchedIpo.status === 'LISTED' || matchedIpo.status === 'CLOSED';
-    setAllotmentResult({
-      searched: true,
-      status: isFinalized ? 'FINALIZED' : 'PENDING',
-      company: matchedIpo.companyName,
-      slug: matchedIpo.slug,
-      registrar: matchedIpo.registrar || 'Link Intime India Pvt Ltd',
-      allotmentDate: matchedIpo.dates?.allotmentDate || 'To Be Announced',
-      refundDate: matchedIpo.dates?.refundDate || '—',
-      queryId: allotmentQuery.trim(),
-      idType: allotmentIdType,
-    });
-  };
-
-  const getCategoryTitle = () => {
-    switch (categoryFilter) {
-      case 'MAINBOARD':
-        return 'Mainboard IPOs';
-      case 'SME':
-        return 'SME IPOs';
-      case 'ALL':
-      default:
-        return 'All IPOs';
+    if (sortOrder === 'name') return result.sort((a, b) => a.companyName.localeCompare(b.companyName));
+    if (sortOrder === 'latest' || activeSubTab === 'PAST') {
+      const date = (ipo: IpoItem) => ipo.pastDate ?? ipo.dates.offerStartDate ?? '';
+      return result.sort((a, b) => date(b).localeCompare(date(a)) || a.companyName.localeCompare(b.companyName));
     }
-  };
+    return result.sort(compareIpoByDateAsc);
+  }, [iposData, catalogIpos, categoryFilter, activeSubTab, savedOnly, saved, sortOrder]);
 
   return (
-    <div className="min-h-screen bg-[#f8fafc] text-slate-900 dark:bg-[#0b0f17] dark:text-[#dfe2ee] font-sans antialiased pb-20 select-none">
+    <div className="ipo-shell min-h-screen font-sans antialiased pb-28">
       {/* ───────────────────────────────────────────────────────────── */}
       {/* 1. TOP HEADER (MATCHING SCREENSHOT 1 & 2) */}
       {/* ───────────────────────────────────────────────────────────── */}
       {activeTab === 'settings' ? (
-        <header className="sticky top-0 z-40 bg-[#0060d2] text-white px-4 py-3.5 shadow-xs">
+        <header className="ipo-topbar sticky top-0 z-40 px-4 py-3">
           <div className="w-full max-w-lg md:max-w-6xl mx-auto flex items-center justify-between">
-            <div className="flex items-center gap-2.5 font-bold text-lg text-white">
-              <TrendingUp className="w-5 h-5 text-white stroke-[2.2]" />
-              <span>IPO Deals</span>
+            <div className="flex items-center gap-2.5">
+              <span className="ipo-wordmark-icon"><TrendingUp size={19} aria-hidden /></span>
+              <span className="ipo-wordmark">IPO Deals</span>
             </div>
+            <ThemeToggle />
           </div>
         </header>
       ) : (
-        <header className="sticky top-0 z-40 bg-white/95 dark:bg-[#0b0f17]/95 backdrop-blur-md border-b border-slate-200/80 dark:border-white/[0.08] px-4 py-3">
+        <header className="ipo-topbar sticky top-0 z-40 px-4 py-3">
           <div className="w-full max-w-lg md:max-w-6xl mx-auto flex items-center justify-between">
-            {/* Header Title with interactive Category Switcher */}
-            <button
-              type="button"
-              onClick={() => setCategoryModalOpen(!categoryModalOpen)}
-              className="flex items-center gap-1.5 font-bold text-lg text-slate-900 dark:text-white cursor-pointer hover:opacity-80 transition-opacity"
-            >
-              <span suppressHydrationWarning>{getCategoryTitle()}</span>
-              <ChevronDown className="w-4 h-4 text-slate-500 transition-transform duration-200" />
-            </button>
+            <div className="flex items-center gap-2.5">
+              <span className="ipo-wordmark-icon"><TrendingUp size={19} aria-hidden /></span>
+              <span className="ipo-wordmark">IPO Deals</span>
+            </div>
 
             {/* Action icons: Search & Animated Sun-Moon Theme Toggle */}
             <div className="flex items-center gap-2">
               {/* Search Toggle */}
-              <button
+              {activeTab === 'ipos' && <button
                 type="button"
                 onClick={() => {
                   setSearchOpen((prev) => !prev);
@@ -347,39 +284,15 @@ export default function HomePage() {
                 )}
               >
                 <Search className="w-5 h-5 stroke-[1.8]" />
-              </button>
+              </button>}
 
               {/* Animated Sun → Moon Theme Toggle */}
               <ThemeToggle />
             </div>
           </div>
 
-          {/* Category Filter Dropdown / Selection Bar */}
-          {categoryModalOpen && (
-            <div className="w-full max-w-lg md:max-w-6xl mx-auto mt-2 pt-2 pb-1 border-t border-slate-100 dark:border-white/[0.08] flex items-center gap-2">
-              {(['MAINBOARD', 'SME', 'ALL'] as const).map((cat) => (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => {
-                    setCategoryFilter(cat);
-                    setCategoryModalOpen(false);
-                  }}
-                  className={cn(
-                    'flex-1 py-1.5 px-3 rounded-xl text-xs font-semibold transition-all cursor-pointer text-center',
-                    categoryFilter === cat
-                      ? 'bg-blue-600 text-white shadow-xs'
-                      : 'bg-slate-100 dark:bg-[#161f30] text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/10'
-                  )}
-                >
-                  {cat === 'MAINBOARD' ? 'Mainboard' : cat === 'SME' ? 'SME' : 'All IPOs'}
-                </button>
-              ))}
-            </div>
-          )}
-
           {/* Expandable Search Input */}
-          {searchOpen && (
+          {activeTab === 'ipos' && searchOpen && (
             <div className="w-full max-w-lg md:max-w-6xl mx-auto mt-2.5">
               <div className="relative flex items-center">
                 <Search className="absolute left-3 w-4 h-4 text-slate-400" />
@@ -387,7 +300,8 @@ export default function HomePage() {
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search company or symbol..."
+                  placeholder="Search all IPOs by company or symbol"
+                  aria-label="Search all IPOs"
                   autoFocus
                   className="w-full pl-9 pr-8 py-2 bg-slate-50 dark:bg-[#121826] border border-slate-200 dark:border-white/[0.1] rounded-xl text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-blue-500 dark:focus:border-blue-400 transition-colors"
                 />
@@ -395,6 +309,7 @@ export default function HomePage() {
                   <button
                     type="button"
                     onClick={() => setSearchQuery('')}
+                    aria-label="Clear IPO search"
                     className="absolute right-2.5 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
@@ -404,40 +319,6 @@ export default function HomePage() {
             </div>
           )}
 
-          {/* ───────────────────────────────────────────────────────────── */}
-          {/* SUBTABS ROW: Current IPO | Upcoming IPO | Past IPO */}
-          {/* ───────────────────────────────────────────────────────────── */}
-          {activeTab === 'ipos' && (
-            <div className="w-full max-w-lg md:max-w-6xl mx-auto flex items-center justify-between border-t border-slate-100 dark:border-white/[0.06] mt-2.5 pt-1 text-xs">
-              {(
-                [
-                  { id: 'OPEN_CLOSED', label: 'Current IPO' },
-                  { id: 'UPCOMING', label: 'Upcoming IPO' },
-                  { id: 'LISTED', label: 'Past IPO' },
-                ] as const
-              ).map((sub) => {
-                const isActive = activeSubTab === sub.id;
-                return (
-                  <button
-                    key={sub.id}
-                    type="button"
-                    onClick={() => setActiveSubTab(sub.id)}
-                    className={cn(
-                      'flex-1 py-2 text-center transition-colors relative cursor-pointer font-medium',
-                      isActive
-                        ? 'text-blue-600 dark:text-blue-400 font-bold'
-                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                    )}
-                  >
-                    {sub.label}
-                    {isActive && (
-                      <div className="absolute bottom-0 left-4 right-4 h-0.5 bg-blue-600 dark:bg-blue-400 rounded-full" />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          )}
         </header>
       )}
 
@@ -445,52 +326,124 @@ export default function HomePage() {
       {/* ───────────────────────────────────────────────────────────── */}
       {/* 2. MAIN CONTENT AREA */}
       {/* ───────────────────────────────────────────────────────────── */}
-      <main className="w-full max-w-lg md:max-w-6xl mx-auto px-3.5 sm:px-4 py-3 space-y-3">
+      <main className="w-full max-w-lg md:max-w-6xl mx-auto px-4 sm:px-6 py-5 space-y-5">
         {/* ==================================================================== */}
         {/* TAB 1: IPOS FEED (SCREENSHOT DESIGN) */}
         {/* ==================================================================== */}
         {activeTab === 'ipos' && (
-          <div className="space-y-3">
+          <div className="space-y-4">
+            <MarketPulse ipos={catalogIpos} onSelect={(tab) => {
+              setActiveSubTab(tab);
+              setCategoryFilter('ALL');
+              setSavedOnly(false);
+            }} />
+            {!searching && (
+            <section className="ipo-controls" aria-label="IPO filters">
+              <div className="ipo-segments">
+                {lifecycleTabs.map(({ id, label }) => (
+                  <button key={id} type="button" aria-pressed={!savedOnly && activeSubTab === id}
+                    onClick={() => { setActiveSubTab(id); setSavedOnly(false); }}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="ipo-filter-row">
+                <button type="button" className="ipo-field inline-flex items-center gap-1 cursor-pointer" aria-pressed={savedOnly} onClick={() => setSavedOnly(!savedOnly)}>
+                  <Bookmark size={15} fill={savedOnly ? 'currentColor' : 'none'} aria-hidden /> Saved
+                </button>
+                <div>
+                  {!savedOnly && (
+                    <InlineSelect label="IPO category" value={categoryFilter} onChange={setCategoryFilter} align="start"
+                      options={[{ value: 'ALL', label: 'All boards' }, { value: 'MAINBOARD', label: 'Mainboard' }, { value: 'SME', label: 'SME' }]} />
+                  )}
+                  <InlineSelect label="Sort IPOs" value={sortOrder} onChange={setSortOrder} options={[
+                    { value: 'schedule', label: 'By schedule' },
+                    { value: 'latest', label: 'Newest first' },
+                    { value: 'gmp', label: activeSubTab === 'PAST' ? 'Highest last GMP' : 'Highest GMP' },
+                    { value: 'subscription', label: 'Most subscribed' },
+                    { value: 'name', label: 'Company A–Z' },
+                  ]} />
+                </div>
+              </div>
+            </section>
+            )}
+            <p className="ipo-muted text-sm" aria-live="polite">
+              {isLoading ? 'Loading IPOs' : searching
+                ? `${searchResults.length} ${searchResults.length === 1 ? 'match' : 'matches'} across all IPO tabs and boards`
+                : `${processedIpos.length} ${processedIpos.length === 1 ? 'IPO' : 'IPOs'}`}
+            </p>
             {isLoading ? (
               <div className="py-20 text-center space-y-3">
                 <div className="w-8 h-8 border-2 border-blue-600 border-t-transparent rounded-full animate-spin mx-auto" />
                 <p className="text-xs text-slate-500 dark:text-slate-400">Loading IPO offerings...</p>
               </div>
-            ) : processedIpos.length === 0 ? (
+            ) : ipoLoadError ? (
+              <div className="ipo-card p-6 text-center space-y-3" role="alert">
+                <p>IPO data could not be loaded.</p>
+                <button type="button" className="ipo-field" onClick={loadDatabaseIpos}>Try again</button>
+              </div>
+            ) : searching && searchResults.length > 0 ? (
+              <div className="grid grid-cols-1 sm:[grid-template-columns:repeat(auto-fill,minmax(300px,1fr))] gap-3 sm:gap-4">
+                {searchResults.map(({ ipo, approximate }) => {
+                  const stage = lifecycleTabs.find((tab) => tab.id === ipo.feedStage);
+                  return (
+                    <div key={ipo.slug} className="min-w-0 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        {stage && <button type="button" className="ipo-field px-2 cursor-pointer font-semibold"
+                          aria-label={`View ${ipo.companyName} in ${stage.label}`} onClick={() => {
+                            setActiveSubTab(stage.id);
+                            setCategoryFilter('ALL');
+                            setSavedOnly(false);
+                            setSearchQuery('');
+                            setSearchOpen(false);
+                          }}>{stage.label} <ArrowUpRight className="inline size-3" aria-hidden /></button>}
+                        {approximate && <span className="ipo-muted">Similar name</span>}
+                      </div>
+                      <IpoCard ipo={ipo} isListedView={ipo.status === 'LISTED'} saved={saved.has(ipo.slug)} onToggleSave={() => toggle(ipo.slug)} />
+                    </div>
+                  );
+                })}
+              </div>
+            ) : searching || processedIpos.length === 0 ? (
               <div className="p-8 text-center rounded-2xl bg-white dark:bg-[#161f30] border border-slate-200/80 dark:border-white/[0.08] shadow-xs space-y-3 max-w-md mx-auto">
                 <div className="w-12 h-12 rounded-2xl bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 flex items-center justify-center mx-auto">
                   <FileQuestion className="w-6 h-6 stroke-[1.75]" />
                 </div>
                 <div className="space-y-1">
                   <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                    No IPOs Found
+                    {!searching && savedOnly ? 'No saved IPOs here' : 'No IPOs found'}
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
-                    {searchQuery
-                      ? `No match found for "${searchQuery}".`
-                      : `No ${getCategoryTitle()} currently available in this tab.`}
+                    {searching
+                      ? `No matches for "${searchQuery.trim()}" across the current IPO catalog.`
+                      : savedOnly ? 'Use the bookmark on an IPO to save it on this device.' : 'There are no IPOs matching this view.'}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => {
                     setSearchQuery('');
+                    if (searching) return;
                     setCategoryFilter('ALL');
+                    setSavedOnly(false);
+                    setSortOrder('schedule');
                     loadDatabaseIpos();
                   }}
                   className="inline-flex items-center gap-1.5 py-2 px-4 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs rounded-xl transition-colors cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Reset Filters</span>
+                  <span>{searching ? 'Clear search' : 'Reset Filters'}</span>
                 </button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:[grid-template-columns:repeat(auto-fit,minmax(330px,1fr))] gap-3 sm:gap-4">
+              <div className="grid grid-cols-1 sm:[grid-template-columns:repeat(auto-fill,minmax(300px,1fr))] gap-3 sm:gap-4">
                 {processedIpos.map((ipo) => (
                   <IpoCard
                     key={ipo.slug}
                     ipo={ipo}
-                    isListedView={activeSubTab === 'LISTED'}
+                    isListedView={ipo.status === 'LISTED'}
+                    saved={saved.has(ipo.slug)}
+                    onToggleSave={() => toggle(ipo.slug)}
                   />
                 ))}
               </div>
@@ -502,222 +455,55 @@ export default function HomePage() {
         {/* TAB 2: ALLOTMENT / PANS CHECKER (STRICT 7-DAY SERVER-SIDE WINDOW) */}
         {/* ==================================================================== */}
         {activeTab === 'allotment' && (() => {
-          const selectedAllotmentIpo =
-            allotmentIpos.all.find(
-              (i) => i.symbol === allotmentSymbol || i.slug === allotmentSymbol
-            ) || allotmentIpos.all[0];
+          const company = allotmentIpos.all.find((ipo) => ipo.slug === allotmentSymbol) ?? allotmentIpos.all[0];
+          const registrarUrl = company?.registrarUrl?.startsWith('https://') ? company.registrarUrl : undefined;
 
           return (
-            <div className="space-y-3 max-w-xl mx-auto">
-              <div>
-                <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                  Allotment & PAN Checker
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Registrar verification for offerings closed within the recent 7-day window
-                </p>
+            <section className="space-y-4 max-w-xl mx-auto">
+              <div className="market-pulse market-pulse-compact">
+                <div className="market-pulse-content">
+                  <div className="market-pulse-label"><Landmark size={16} aria-hidden /> Registrar lookup</div>
+                  <h1>IPO allotment</h1>
+                </div>
               </div>
-
-              {allotmentLoading ? (
-                <div className="bg-white dark:bg-[#161f30] p-8 rounded-2xl border border-slate-200/90 dark:border-white/[0.08] text-center space-y-2">
-                  <div className="w-6 h-6 border-2 border-blue-600 border-t-transparent rounded-full animate-spin mx-auto" />
-                  <p className="text-xs text-slate-500">Loading recent 7-day offerings...</p>
-                </div>
-              ) : allotmentIpos.all.length === 0 ? (
-                <div className="bg-white dark:bg-[#161f30] p-8 rounded-2xl border border-slate-200/90 dark:border-white/[0.08] text-center space-y-2 text-xs text-slate-500">
-                  <FileQuestion className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto" />
-                  <p className="font-semibold text-slate-700 dark:text-slate-300">
-                    No IPOs Closed in the Past 7 Days
-                  </p>
-                  <p className="text-slate-400 text-[11px]">
-                    Allotment verification is available strictly within 7 days of an IPO offer close date.
-                  </p>
-                </div>
-              ) : (
-                <form
-                  onSubmit={handleCheckAllotment}
-                  className="bg-white dark:bg-[#161f30] p-4 rounded-2xl border border-slate-200/90 dark:border-white/[0.08] shadow-xs space-y-3.5 text-xs"
-                >
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                        Select IPO Offering
-                      </label>
-                      <span className="text-[10px] text-blue-600 dark:text-blue-400 font-medium">
-                        Recent 7-Day Window
-                      </span>
-                    </div>
-                    <select
-                      value={allotmentSymbol}
-                      onChange={(e) => setAllotmentSymbol(e.target.value)}
-                      className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826] border border-slate-200 dark:border-white/[0.1] text-slate-900 dark:text-white font-medium focus:outline-none focus:border-blue-500"
-                    >
-                      {allotmentIpos.mainboard.length > 0 && (
-                        <optgroup label="MAINBOARD">
-                          {allotmentIpos.mainboard.map((item) => (
-                            <option key={item.slug} value={item.symbol || item.slug}>
-                              {item.companyName} ({item.symbol || 'IPO'})
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                      {allotmentIpos.sme.length > 0 && (
-                        <optgroup label="SME">
-                          {allotmentIpos.sme.map((item) => (
-                            <option key={item.slug} value={item.symbol || item.slug}>
-                              {item.companyName} ({item.symbol || 'SME'})
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                    </select>
-
-                    {selectedAllotmentIpo && (
-                      <div className="mt-2 pt-2 border-t border-slate-100 dark:border-white/[0.06] flex items-center justify-between text-[11px]">
-                        <span className="text-slate-500">
-                          Closed: <strong className="text-slate-700 dark:text-slate-300 font-numeric">{selectedAllotmentIpo.dates.offerEndDate}</strong>
-                          {selectedAllotmentIpo.dates.refundDate && (
-                            <> • Refund: <strong className="text-slate-700 dark:text-slate-300 font-numeric">{selectedAllotmentIpo.dates.refundDate}</strong></>
-                          )}
-                        </span>
-                        <Link
-                          href={`/ipos/${selectedAllotmentIpo.slug}?from=allotment`}
-                          className="text-blue-600 dark:text-blue-400 font-semibold hover:underline"
-                        >
-                          View IPO Details →
-                        </Link>
+              <div className="ipo-card p-5 space-y-4">
+                {allotmentLoading ? <p>Loading eligible IPOs…</p> : !company ? (
+                  <p>No IPOs closed in the past seven days.</p>
+                ) : (
+                  <>
+                    <label htmlFor="allotment-ipo" className="block text-sm font-bold">Select an IPO</label>
+                    <InlineSelect id="allotment-ipo" label="Select IPO" value={company.slug}
+                      onChange={setAllotmentSymbol} align="start"
+                      options={allotmentIpos.all.map((ipo) => ({ value: ipo.slug, label: ipo.companyName }))} />
+                    <dl className="grid grid-cols-2 gap-3 text-sm">
+                      <div><dt className="ipo-muted">Registrar</dt><dd className="font-semibold">{company.registrar || 'Awaiting details'}</dd></div>
+                      <div><dt className="ipo-muted">Allotment date</dt><dd className="font-semibold">{company.dates.allotmentDate || 'To be announced'}</dd></div>
+                    </dl>
+                    {registrarUrl ? (
+                      <a href={registrarUrl} target="_blank" rel="noopener noreferrer" className="ipo-primary-button">
+                        Check on registrar site <ArrowUpRight size={17} aria-hidden />
+                      </a>
+                    ) : <div className="space-y-2">
+                      <p className="text-sm ipo-muted">A registrar link is unavailable. Use the exchange where you applied.</p>
+                      <div className="flex flex-wrap gap-2">
+                        <a href="https://www.nseindia.com/static/invest/check-trades-bids-verify-ipo-bids" target="_blank" rel="noopener noreferrer" className="ipo-field inline-flex items-center gap-1 text-sm font-semibold">
+                          NSE bid verification <ArrowUpRight size={15} aria-hidden />
+                        </a>
+                        <a href="https://www.bseindia.com/investors/appli_check.aspx" target="_blank" rel="noopener noreferrer" className="ipo-field inline-flex items-center gap-1 text-sm font-semibold">
+                          BSE application status <ArrowUpRight size={15} aria-hidden />
+                        </a>
                       </div>
-                    )}
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                      Query Mode
-                    </label>
-                    <div className="grid grid-cols-3 gap-2">
-                      {(
-                        [
-                          { id: 'PAN', label: 'PAN Card' },
-                          { id: 'APP', label: 'App No' },
-                          { id: 'DP', label: 'DP / Client ID' },
-                        ] as const
-                      ).map((m) => (
-                        <button
-                          key={m.id}
-                          type="button"
-                          onClick={() => setAllotmentIdType(m.id)}
-                          className={cn(
-                            'py-2 px-1 text-center font-bold text-[11px] rounded-xl border transition-all cursor-pointer',
-                            allotmentIdType === m.id
-                              ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-600 dark:border-blue-400 text-blue-600 dark:text-blue-400'
-                              : 'bg-slate-50 dark:bg-[#121826] border-slate-200 dark:border-white/[0.08] text-slate-600 dark:text-slate-400'
-                          )}
-                        >
-                          {m.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                      {allotmentIdType === 'PAN'
-                        ? 'Enter 10-Digit PAN Number'
-                        : allotmentIdType === 'APP'
-                        ? 'Enter Application Number'
-                        : 'Enter 16-Digit DP / Client ID'}
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={allotmentQuery}
-                      onChange={(e) => setAllotmentQuery(e.target.value)}
-                      placeholder={allotmentIdType === 'PAN' ? 'ABCDE1234F' : 'Enter number...'}
-                      className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826] border border-slate-200 dark:border-white/[0.1] text-slate-900 dark:text-white font-mono uppercase tracking-wider focus:outline-none focus:border-blue-500"
-                    />
-                  </div>
-
-                  <button
-                    type="submit"
-                    className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl transition-colors shadow-xs text-center cursor-pointer"
-                  >
-                    Check Allotment Status
-                  </button>
-                </form>
-              )}
-
-              {allotmentResult && (
-                <div
-                  className={cn(
-                    'rounded-2xl p-4 border text-xs space-y-3 shadow-xs',
-                    allotmentResult.status === 'FINALIZED'
-                      ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/50'
-                      : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/50'
-                  )}
-                >
-                  <div className="flex items-center gap-2">
-                    {allotmentResult.status === 'FINALIZED' ? (
-                      <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    ) : (
-                      <Clock className="w-5 h-5 text-amber-500 shrink-0" />
-                    )}
-                    <div>
-                      <h4 className="font-bold text-sm text-slate-900 dark:text-white">
-                        {allotmentResult.status === 'FINALIZED'
-                          ? 'Allotment Finalized by Registrar'
-                          : 'Allotment Pending Announcement'}
-                      </h4>
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {allotmentResult.company}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2 p-3 rounded-xl bg-white/70 dark:bg-[#161f30]/80 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-500 dark:text-slate-400">Official Registrar</span>
-                      <strong className="text-slate-800 dark:text-slate-200 font-semibold">
-                        {allotmentResult.registrar}
-                      </strong>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-500 dark:text-slate-400">Allotment Date</span>
-                      <strong className="text-slate-800 dark:text-slate-200 font-numeric">
-                        {allotmentResult.allotmentDate}
-                      </strong>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-500 dark:text-slate-400">Refund Date</span>
-                      <strong className="text-slate-800 dark:text-slate-200 font-numeric">
-                        {allotmentResult.refundDate}
-                      </strong>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-500 dark:text-slate-400">Queried ID ({allotmentResult.idType})</span>
-                      <strong className="text-slate-800 dark:text-slate-200 font-mono">
-                        {allotmentResult.queryId}
-                      </strong>
-                    </div>
-                  </div>
-
-                  {allotmentResult.slug && (
-                    <div className="pt-1 text-right">
-                      <Link
-                        href={`/ipos/${allotmentResult.slug}?from=allotment`}
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline"
-                      >
-                        View Full Offering Analysis →
-                      </Link>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
+                    </div>}
+                    <Link href={`/ipos/${company.slug}?from=allotment`} className="block text-sm font-bold text-teal-700 dark:text-teal-300">View IPO details</Link>
+                  </>
+                )}
+              </div>
+            </section>
           );
         })()}
 
         {activeTab === 'settings' && (
-          <div className="max-w-xl mx-auto">
+          <div className="w-full">
             <SettingsView />
           </div>
         )}

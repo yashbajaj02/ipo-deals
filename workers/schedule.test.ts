@@ -120,3 +120,33 @@ test('Scheduler: legacy and test cron overrides are preserved', () => {
     'full'
   );
 });
+
+test('Scheduler: configured three-hour cron stays dynamic to preserve provider quotas', () => {
+  for (let hour = 0; hour < 24; hour += 3) {
+    const result = determineScheduledMode({
+      cron: '0 */3 * * *',
+      type: 'cron',
+      scheduledTime: Date.UTC(2026, 11, 6, hour),
+    });
+    assert.equal(result.mode, 'dynamic');
+  }
+});
+
+test('Scheduler: four GMP snapshot crons map to gmp mode', () => {
+  for (const cron of ['0 4 * * *', '0 8 * * *', '0 12 * * *', '0 16 * * *']) {
+    assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.now() }).mode, 'gmp');
+  }
+});
+
+test('Scheduler: weekday post-market cron maps to cmp mode', () => {
+  assert.equal(determineScheduledMode({ cron: '15 10 * * 1-5', type: 'cron', scheduledTime: Date.now() }).mode, 'cmp');
+});
+
+test('Scheduler: the daily company research cron does not trigger a market sync', () => {
+  const result = determineScheduledMode({
+    cron: '15 1 * * *',
+    type: 'cron',
+    scheduledTime: Date.UTC(2026, 11, 6, 1),
+  });
+  assert.equal(result.mode, 'research');
+});

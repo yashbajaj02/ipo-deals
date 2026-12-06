@@ -17,6 +17,21 @@ import { usageTracker } from '../usage-tracker';
  * - Authentication: X-API-KEY header
  * ==============================================================================
  */
+function getSubscriptionNumber(source: Record<string, unknown>, ...keys: string[]): number | undefined {
+  for (const key of keys) {
+    const value = source[key];
+    const numericValue = typeof value === 'string' ? Number(value.replace(/,/g, '').replace(/[x%]$/i, '').trim()) : Number(value);
+    if (value !== null && value !== undefined && value !== '' && Number.isFinite(numericValue) && numericValue >= 0) {
+      return numericValue;
+    }
+  }
+  return undefined;
+}
+
+function getQuotaPercent(source: Record<string, unknown>, category: string): number | undefined {
+  return getSubscriptionNumber(source, `${category}_quota_percent`, `${category}_quota`);
+}
+
 export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
   readonly providerId = 'ipo_guru';
   readonly providerName = 'IPO Guru';
@@ -72,6 +87,7 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
     const apiUrl = process.env.IPO_GURU_API_URL || 'https://www.ipoguru.in/api/v2/ipos';
 
     try {
+      await usageTracker.recordRequest(this.providerId);
       const response = await fetch(apiUrl, {
         method: 'GET',
         headers: {
@@ -81,9 +97,6 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
         },
         signal: AbortSignal.timeout(30000), // 30s timeout
       });
-
-      // Record real external API request
-      await usageTracker.recordRequest(this.providerId);
 
       // Handle Rate Limit / Quota Exceeded (429 / 402)
       if (response.status === 429 || response.status === 402) {
@@ -194,10 +207,10 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
 
         const rawStatus = String(item.status || '').toUpperCase();
         const status: 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED' =
-          rawStatus === 'UPCOMING' ? 'UPCOMING' :
-          rawStatus === 'OPEN' ? 'OPEN' :
-          rawStatus === 'CLOSED' ? 'CLOSED' :
-          rawStatus === 'LISTED' || item.is_listed === true ? 'LISTED' : 'UPCOMING';
+          rawStatus === 'LISTED' || item.is_listed === true ? 'LISTED'
+          : rawStatus === 'OPEN' ? 'OPEN'
+          : rawStatus === 'CLOSED' ? 'CLOSED'
+          : 'UPCOMING';
 
         const lotSize = item.lot_size != null && Number(item.lot_size) > 0
           ? Number(item.lot_size)
@@ -337,7 +350,9 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
             ''
         ) || undefined;
 
-        const logoUrl = item.logo ? String(item.logo) : item.logo_url ? String(item.logo_url) : undefined;
+        const images = item.images as { logo?: unknown } | undefined;
+        const logo = item.logo ?? item.logo_url ?? images?.logo;
+        const logoUrl = typeof logo === 'string' && logo.trim() ? logo.trim() : undefined;
         const description = item.about
           ? String(item.about)
           : item.description
@@ -351,6 +366,7 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
         return {
           companyName,
           symbol,
+          isin: item.isin ? String(item.isin) : undefined,
           slug,
           category: isSme ? 'SME' : 'MAINBOARD',
           status,
@@ -375,6 +391,7 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
           strengths,
           risks,
           listingPrice,
+          currentPrice: Number(item.cmp) > 0 ? Number(item.cmp) : undefined,
           dates: {
             offerStartDate,
             offerEndDate,
@@ -397,29 +414,41 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
 
   async fetchGmpData(companySlug?: string): Promise<NormalizedGmpPayload[]> {
     try {
-      const rawList = await this.fetchRawList();
+      const apiKey = this.getApiKey();
+      if (!apiKey) return [];
+      const apiRoot = (process.env.IPO_GURU_API_URL || 'https://www.ipoguru.in/api/v2').replace(/\/ipos\/?$/, '');
+      await usageTracker.recordRequest(this.providerId, { details: { endpoint: 'gmp' } });
+      const response = await fetch(`${apiRoot}/gmp`, {
+        method: 'GET',
+        headers: { 'X-API-KEY': apiKey, Accept: 'application/json' },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (response.status === 429 || response.status === 402) {
+        const resetAt = new Date(Date.now() + (Number(response.headers.get('Retry-After')) || 60) * 1000);
+        await usageTracker.lockProvider(this.providerId, resetAt, `IPO Guru GMP endpoint rate/quota limit (HTTP ${response.status})`);
+        throw new ProviderQuotaExceededError(this.providerId, resetAt, 'IPO Guru GMP endpoint is unavailable on the current quota', response.status);
+      }
+      if (!response.ok) throw new Error(`IPO Guru GMP endpoint returned HTTP ${response.status}`);
+      const body = await response.json() as { data?: Record<string, unknown>[]; ipos?: Record<string, unknown>[] };
+      const rawList = Array.isArray(body.data) ? body.data : Array.isArray(body.ipos) ? body.ipos : [];
 
       const results: NormalizedGmpPayload[] = [];
 
       for (const item of rawList) {
         if (companySlug && item.slug !== companySlug) continue;
-        if (item.gmp == null) continue;
+        if (item.is_listed === true || String(item.status).toLowerCase() === 'listed') continue;
+        if (item.gmp == null && item.gmp_amount == null) continue;
 
         const companyName = String(item.name || item.display_name || item.company_name || '');
         const slug = String(item.slug || companyName.toLowerCase().replace(/[^a-z0-9]+/g, '-'));
 
         const gmpObj = (item.gmp && typeof item.gmp === 'object') ? (item.gmp as Record<string, unknown>) : null;
 
-        let gmpAmount: number | undefined = undefined;
-        if (gmpObj && gmpObj.price != null && !isNaN(Number(gmpObj.price))) {
-          gmpAmount = Number(gmpObj.price);
-        } else if (item.gmp != null && !isNaN(Number(item.gmp))) {
-          gmpAmount = Number(item.gmp);
-        } else if (item.gmp_amount != null && !isNaN(Number(item.gmp_amount))) {
-          gmpAmount = Number(item.gmp_amount);
-        }
-
-        if (gmpAmount === undefined) continue;
+        const rawAmount = gmpObj?.price ?? item.gmp_amount ?? item.gmp;
+        if ((typeof rawAmount !== 'number' && typeof rawAmount !== 'string') ||
+            String(rawAmount).trim() === '') continue;
+        const gmpAmount = Number(rawAmount);
+        if (!Number.isFinite(gmpAmount)) continue;
 
         let maxPrice = Number(item.price_max || item.issue_price || item.price || 0);
         if (!maxPrice && typeof item.price_band === 'string') {
@@ -428,8 +457,9 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
         }
 
         let gmpPercentage: number | undefined = undefined;
-        if (gmpObj && gmpObj.percentage != null && !isNaN(Number(gmpObj.percentage))) {
-          gmpPercentage = Number(gmpObj.percentage);
+        const reportedPercentage = String(gmpObj?.percentage ?? '').trim().replace(/%$/, '');
+        if (reportedPercentage && Number.isFinite(Number(reportedPercentage))) {
+          gmpPercentage = Number(reportedPercentage);
         } else if (item.gmp_percent != null && !isNaN(Number(item.gmp_percent))) {
           gmpPercentage = Number(item.gmp_percent);
         } else if (maxPrice > 0) {
@@ -466,43 +496,148 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
   }
 
   async fetchSubscriptionData(companySlug?: string): Promise<NormalizedSubscriptionPayload[]> {
+    // Free tier does not include /subscription (HTTP 402). Category/total
+    // subscription data is supplied by Upstox or IPO Alerts instead.
+    return [];
+    /*
     try {
       const rawList = await this.fetchRawList();
+      const resultsBySlug = new Map<string, NormalizedSubscriptionPayload>();
 
-      const results: NormalizedSubscriptionPayload[] = [];
-
+      // Preserve any category or total subscription values returned in the catalog response.
       for (const item of rawList) {
         if (companySlug && item.slug !== companySlug) continue;
-
-        const totalSubVal = item.subscription_total ?? item.total_subscription ?? item.subscription;
-        if (totalSubVal === undefined || totalSubVal === null || totalSubVal === '') continue;
-
-        const totalSubscription = Number(totalSubVal);
-        if (isNaN(totalSubscription) || totalSubscription < 0) continue;
-
+        const subscription = item.subscription && typeof item.subscription === 'object'
+          ? item.subscription as Record<string, unknown>
+          : {};
+        const qib = getSubscriptionNumber(item, 'qib') ?? getSubscriptionNumber(subscription, 'qib', 'QIB');
+        const nii = getSubscriptionNumber(item, 'nii') ?? getSubscriptionNumber(subscription, 'nii', 'NII');
+        const bNii = getSubscriptionNumber(item, 'b_nii', 'bNii', 'b_nii_subscription') ?? getSubscriptionNumber(subscription, 'b_nii', 'bNii');
+        const sNii = getSubscriptionNumber(item, 's_nii', 'sNii', 's_nii_subscription') ?? getSubscriptionNumber(subscription, 's_nii', 'sNii');
+        const retail = getSubscriptionNumber(item, 'retail') ?? getSubscriptionNumber(subscription, 'retail', 'RII');
+        const employee = getSubscriptionNumber(item, 'employee') ?? getSubscriptionNumber(subscription, 'employee');
+        const shareholder = getSubscriptionNumber(item, 'shareholder') ?? getSubscriptionNumber(subscription, 'shareholder');
         const companyName = String(item.name || item.display_name || item.company_name || '');
-        const slug = String(item.slug || companyName.toLowerCase().replace(/[^a-z0-9]+/g, '-'));
-
-        const qib = item.qib != null && !isNaN(Number(item.qib)) ? Number(item.qib) : undefined;
-        const nii = item.nii != null && !isNaN(Number(item.nii)) ? Number(item.nii) : undefined;
-        const retail = item.retail != null && !isNaN(Number(item.retail)) ? Number(item.retail) : undefined;
-
-        results.push({
+        const slug = String(item.slug || companyName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, ''));
+        const rootCategoryInputs = [
+          { value: qib, quota: getQuotaPercent(item, 'qib') },
+          { value: nii, quota: getQuotaPercent(item, 'nii') },
+          { value: retail, quota: getQuotaPercent(item, 'retail') },
+        ];
+        const rootQuotaTotal = rootCategoryInputs.reduce((sum, entry) => sum + (entry.quota || 0), 0);
+        const calculatedRootTotal = rootQuotaTotal >= 99.5 && rootCategoryInputs.every((entry) => entry.value !== undefined && entry.quota !== undefined)
+          ? rootCategoryInputs.reduce((sum, entry) => sum + entry.value! * entry.quota!, 0) / rootQuotaTotal
+          : undefined;
+        const rawTotal = getSubscriptionNumber(item, 'subscription_total', 'total_subscription') ??
+          (typeof item.subscription === 'number' || typeof item.subscription === 'string'
+            ? getSubscriptionNumber(item, 'subscription')
+            : getSubscriptionNumber(subscription, 'timesSubscribed', 'total', 'overall', 'total_subscription'));
+        const total = calculatedRootTotal ?? rawTotal;
+        if (!slug || total === undefined) continue;
+        resultsBySlug.set(slug, {
           companySlug: slug,
-          snapshotTimestamp: item.updated_at ? new Date(String(item.updated_at)) : new Date(),
+          snapshotTimestamp: (subscription.updated_at || item.updated_at) ? new Date(String(subscription.updated_at || item.updated_at)) : new Date(),
           qibSubscription: qib,
           niiSubscription: nii,
+          bNiiSubscription: bNii,
+          sNiiSubscription: sNii,
           retailSubscription: retail,
-          totalSubscription,
+          employeeSubscription: employee,
+          shareholderSubscription: shareholder,
+          totalSubscription: total,
           providerId: this.providerId,
         });
       }
 
-      return results;
+      // IPO Guru's Standard+ subscription endpoint publishes category bid counts.
+      // Query one currently open IPO per 3-hour market cycle to stay inside the
+      // 50/day app cap and preserve the 18-request recovery reserve.
+      const openIpos = rawList.filter((item) => String(item.status || '').toLowerCase() === 'open');
+      if (!companySlug && openIpos.length && !usageTracker.isFeatureDisabled(this.providerId, 'category_subscription') && usageTracker.getNormalRequestsRemaining(this.providerId) > 0) {
+        const cycle = Math.floor(Date.now() / (3 * 60 * 60 * 1000)) % 8;
+        const selected = openIpos[cycle % openIpos.length];
+        const companyName = String(selected.name || selected.display_name || selected.company_name || '');
+        const slug = String(selected.slug || companyName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, ''));
+        if (slug && usageTracker.hasQuota(this.providerId)) {
+          const waitMs = usageTracker.getRequestPacingDelayMs(this.providerId);
+          if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+          if (usageTracker.hasQuota(this.providerId)) {
+            const apiKey = this.getApiKey();
+            const configuredUrl = process.env.IPO_GURU_API_URL || 'https://www.ipoguru.in/api/v2/ipos';
+            const apiRoot = configuredUrl.replace(/\/ipos\/?$/, '');
+            const url = `${apiRoot}/ipos/${encodeURIComponent(slug)}/subscription`;
+            await usageTracker.recordRequest(this.providerId, { details: { endpoint: 'subscription', slug } });
+            const response = await fetch(url, {
+              method: 'GET',
+              headers: { 'X-API-KEY': apiKey!, Accept: 'application/json' },
+              signal: AbortSignal.timeout(30000),
+            });
+            if (response.status === 429) {
+              const retryAfter = Number(response.headers.get('Retry-After')) || 60;
+              await usageTracker.lockProvider(this.providerId, new Date(Date.now() + retryAfter * 1000), 'IPO Guru subscription endpoint was rate-limited.');
+            } else if (response.ok) {
+              const json = await response.json() as Record<string, unknown>;
+              const data = (json.data && typeof json.data === 'object' ? json.data : json) as Record<string, unknown>;
+              const summary = data.summary && typeof data.summary === 'object' ? data.summary as Record<string, unknown> : {};
+              const categories = Array.isArray(data.categories) ? data.categories as Record<string, unknown>[] : [];
+              const findCategory = (...keys: string[]) => categories.find((entry) => keys.includes(String(entry.key || '').toUpperCase()));
+              const categoryValue = (...keys: string[]) => {
+                const category = findCategory(...keys);
+                return category ? getSubscriptionNumber(category, 'times_value', 'times') : undefined;
+              };
+              const qib = categoryValue('QIB') ?? getSubscriptionNumber(summary, 'qib');
+              const niiCategory = findCategory('NII');
+              const nii = categoryValue('NII') ?? getSubscriptionNumber(summary, 'nii');
+              const retail = categoryValue('RETAIL') ?? getSubscriptionNumber(summary, 'retail');
+              const employee = categoryValue('EMPLOYEE') ?? getSubscriptionNumber(summary, 'employee');
+              const shareholder = categoryValue('SHAREHOLDER') ?? getSubscriptionNumber(summary, 'shareholder');
+              const niiSubcategories = niiCategory && Array.isArray(niiCategory.sub_categories)
+                ? niiCategory.sub_categories as Record<string, unknown>[]
+                : [];
+              const subCategoryValue = (...keys: string[]) => {
+                const category = niiSubcategories.find((entry) => keys.includes(String(entry.key || '').toUpperCase()));
+                return category ? getSubscriptionNumber(category, 'times_value', 'times') : undefined;
+              };
+              const denominatorCategories = categories.filter((entry) => ['QIB', 'NII', 'RETAIL', 'EMPLOYEE', 'SHAREHOLDER'].includes(String(entry.key || '').toUpperCase()));
+              const hasCompleteCategoryCounts = denominatorCategories.length > 0 && denominatorCategories.every((entry) =>
+                getSubscriptionNumber(entry, 'shares_applied') !== undefined && getSubscriptionNumber(entry, 'shares_offered') !== undefined,
+              );
+              const bidShares = denominatorCategories.reduce((sum, entry) => sum + (getSubscriptionNumber(entry, 'shares_applied') || 0), 0);
+              const offeredShares = denominatorCategories.reduce((sum, entry) => sum + (getSubscriptionNumber(entry, 'shares_offered') || 0), 0);
+              const totalCategoryRow = findCategory('TOTAL');
+              const totalOfferedBySource = totalCategoryRow ? getSubscriptionNumber(totalCategoryRow, 'shares_offered') : undefined;
+              const categoryCountsCoverIssue = totalOfferedBySource === undefined || Math.abs(totalOfferedBySource - offeredShares) <= Math.max(1, totalOfferedBySource * 0.001);
+              const calculatedTotal = hasCompleteCategoryCounts && categoryCountsCoverIssue && offeredShares > 0 ? bidShares / offeredShares : undefined;
+              const totalSubscription = calculatedTotal ?? getSubscriptionNumber(summary, 'total') ?? categoryValue('TOTAL');
+              if (totalSubscription !== undefined) {
+                resultsBySlug.set(slug, {
+                  companySlug: slug,
+                  snapshotTimestamp: summary.updated_at ? new Date(String(summary.updated_at)) : new Date(),
+                  qibSubscription: qib,
+                  niiSubscription: nii,
+                  bNiiSubscription: subCategoryValue('BNII', 'B_NII'),
+                  sNiiSubscription: subCategoryValue('SNII', 'S_NII'),
+                  retailSubscription: retail,
+                  employeeSubscription: employee,
+                  shareholderSubscription: shareholder,
+                  totalSubscription,
+                  providerId: this.providerId,
+                });
+              }
+            } else if (response.status === 402) {
+              await usageTracker.disableFeatureUntilNextQuotaDay(this.providerId, 'category_subscription', 'The API key plan does not include category-wise IPO subscription data.');
+              console.warn('[ipo_guru] Category-wise subscription requires a plan with the subscription scope.');
+            }
+          }
+        }
+      }
+
+      return [...resultsBySlug.values()];
     } catch (err) {
       if (err instanceof ProviderQuotaExceededError) throw err;
       return [];
     }
+    */
   }
 }
 

@@ -1,5 +1,8 @@
+import { isBeforeListing } from '@/lib/ipo-prices';
+import { getIpoFeedStage, getPastIpoDate } from '@/lib/ipo-feed-stage';
 import { db, isDatabaseConfigured } from '@/db';
 import {
+  dataSources,
   ipos,
   ipoDates,
   ipoGmpHistory,
@@ -10,9 +13,25 @@ import {
 import { desc, and, eq, gte, lte, isNotNull, ne, inArray, sql } from 'drizzle-orm';
 import { IpoItem, IpoGmpPoint, IpoAction, IpoActionConfidence, IpoActionBreakdown } from '@/types/ipo';
 import { compareIpoByDateAsc } from '@/lib/utils';
-import { getBulkMarketQuotes } from '@/lib/services/upstox-quotes';
-import { calculateIpoActionScore, saveIpoActionScore } from '@/lib/services/ipo-action-engine';
+import { readMarketQuoteSnapshot } from './market-quote-snapshot';
+import { readResearchSummary } from './research-summary';
+import { calculateIpoActionScore } from '@/lib/services/ipo-action-engine';
 export { compareIpoByDateAsc };
+
+function formatGmpProvider(provider: string | null): string | undefined {
+  if (provider === 'ipo_guru') return 'IPO Guru';
+  if (provider === 'ipo_alerts') return 'IPO Alerts';
+  return provider ?? undefined;
+}
+
+function selectGmpQuotes() {
+  return db
+    .select({ quote: ipoGmpHistory, provider: dataSources.providerName })
+    .from(ipoGmpHistory)
+    .leftJoin(dataSources, eq(ipoGmpHistory.dataSourceId, dataSources.id));
+}
+
+type GmpQuote = typeof ipoGmpHistory.$inferSelect & { provider: string | null };
 
 export function getISTDateString(d: Date = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', {
@@ -84,15 +103,9 @@ export function calculateIpoLifecycleStatus(
   status: 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED',
   offerStartDate?: string,
   offerEndDate?: string,
-  listingDate?: string
+  listingDate?: string,
+  istToday = getISTDateString()
 ): 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED' {
-  const istToday = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Kolkata',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(new Date());
-
   // 1. Listed: listing date has passed (or is today)
   if (listingDate && istToday >= listingDate) {
     return 'LISTED';
@@ -133,8 +146,8 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
     const [allIpos, allDates, allGmp, allSubs, allListings, allActionScores] = await Promise.all([
       db.select().from(ipos),
       db.select().from(ipoDates),
-      db.select().from(ipoGmpHistory).orderBy(desc(ipoGmpHistory.sourceTimestamp)),
-      db.select().from(ipoSubscriptionHistory).orderBy(desc(ipoSubscriptionHistory.snapshotTimestamp)),
+      selectGmpQuotes().orderBy(desc(ipoGmpHistory.sourceTimestamp), desc(ipoGmpHistory.fetchedTimestamp)),
+      db.select().from(ipoSubscriptionHistory).orderBy(desc(ipoSubscriptionHistory.snapshotTimestamp), desc(ipoSubscriptionHistory.fetchedTimestamp)),
       db.select().from(ipoListingResults),
       db.select().from(ipoActionScores),
     ]);
@@ -149,10 +162,10 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
       if (!datesMap.has(d.ipoId)) datesMap.set(d.ipoId, d);
     }
 
-    const gmpHistoryMap = new Map<string, typeof ipoGmpHistory.$inferSelect[]>();
-    for (const g of allGmp) {
-      if (!gmpHistoryMap.has(g.ipoId)) gmpHistoryMap.set(g.ipoId, []);
-      gmpHistoryMap.get(g.ipoId)!.push(g);
+    const gmpHistoryMap = new Map<string, GmpQuote[]>();
+    for (const { quote, provider } of allGmp) {
+      if (!gmpHistoryMap.has(quote.ipoId)) gmpHistoryMap.set(quote.ipoId, []);
+      gmpHistoryMap.get(quote.ipoId)!.push({ ...quote, provider });
     }
 
     const subsMap = new Map<string, typeof ipoSubscriptionHistory.$inferSelect>();
@@ -171,7 +184,10 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
     }
 
     // Map Neon DB records to IpoItem interface
-    const mapped: IpoItem[] = allIpos.map((item) => {
+    const asOfDate = getISTDateString();
+    const activityCutoff = getDaysPriorIST(asOfDate, 7);
+    const mapped: IpoItem[] = allIpos.flatMap((item) => {
+      if (item.isArchived) return [];
       const d = datesMap.get(item.id);
       const ipoGmpRows = gmpHistoryMap.get(item.id) || [];
       const s = subsMap.get(item.id);
@@ -179,10 +195,11 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
 
       // Filter out invalid or artificial zero fallback GMP records
       const validGmpRows = ipoGmpRows.filter((row) => {
+        if (!isBeforeListing(row.sourceTimestamp, formatDateToIST(d?.listingDate))) return false;
         if (row.gmpAmount == null || isNaN(Number(row.gmpAmount))) return false;
         const amt = Number(row.gmpAmount);
         const pct = Number(row.gmpPercentage || 0);
-        return !(amt === 0 && pct === 0);
+        return amt !== 0 || pct !== 0 || row.provider === 'ipo_guru' || row.provider === 'ipo_alerts';
       });
 
       const activeGmpRow = validGmpRows.length > 0 ? validGmpRows[0] : null;
@@ -208,8 +225,36 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         item.status,
         offerStartDate,
         offerEndDate,
-        listingDate
+        listingDate,
+        asOfDate
       );
+
+      const dates = { offerStartDate, offerEndDate, allotmentDate, listingDate };
+      const pastDate = getPastIpoDate(dates, asOfDate);
+      const feedStage = getIpoFeedStage(dynamicStatus, dates, asOfDate);
+      const retentionDate = listingDate ?? allotmentDate;
+      if (feedStage === 'PAST' && (!retentionDate || retentionDate < activityCutoff)) {
+        return [];
+      }
+
+      if (feedStage === 'UPCOMING' && (!offerStartDate || offerStartDate < asOfDate)) {
+        // An undated offer must still be appearing in recent provider syncs.
+        const lastSeen = formatDateToIST(item.updatedAt);
+        if (!lastSeen || lastSeen < activityCutoff || (offerEndDate && offerEndDate < asOfDate)) {
+          return [];
+        }
+      }
+
+      if (feedStage === 'CURRENT' || feedStage === 'CLOSED') {
+        // A stale provider status alone is not evidence of an active issue.
+        const activityDate = offerEndDate ?? offerStartDate;
+        const hasUpcomingMilestone = Boolean(
+          (listingDate && listingDate > asOfDate) || (allotmentDate && allotmentDate > asOfDate)
+        );
+        if (!hasUpcomingMilestone && (!activityDate || activityDate < activityCutoff)) {
+          return [];
+        }
+      }
 
       // Action Score (Automatic IPO Action Engine v1.0)
       const cachedScore = actionScoresMap.get(item.id);
@@ -305,12 +350,9 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         actionScore = calculated.score;
         actionConfidence = calculated.confidence;
         actionBreakdown = calculated.breakdown;
-
-        saveIpoActionScore(item.id, calculated).catch((e) =>
-          console.warn(`[ActionEngine] Failed background score save for ${item.slug}:`, e)
-        );
       }
 
+      const research = readResearchSummary(item.aiDescription);
       return {
         id: item.id,
         action,
@@ -322,9 +364,11 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         slug: item.slug,
         category: item.category === 'SME' ? 'SME' : 'MAINBOARD',
         status: dynamicStatus,
+        feedStage,
+        pastDate,
         priceBandMin,
         priceBandMax,
-        issuePrice: l?.issuePrice != null && !isNaN(Number(l.issuePrice))
+        issuePrice: l && Number(l.issuePrice) > 0
           ? Number(l.issuePrice)
           : priceBandMin && priceBandMax && priceBandMin === priceBandMax
           ? priceBandMax
@@ -345,7 +389,10 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         registrarUrl: item.registrarUrl || undefined,
         logoUrl: item.logoUrl || undefined,
         description: item.description || undefined,
-        aiDescription: item.aiDescription || undefined,
+        aiDescription: research.text,
+        aiResearchSources: research.sources,
+        issueResearch: research.issue,
+        researchProviders: research.providers,
         strengths: Array.isArray(item.strengths) ? (item.strengths as string[]) : undefined,
         risks: Array.isArray(item.risks) ? (item.risks as string[]) : undefined,
         dates: {
@@ -367,7 +414,7 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
                 : priceBandMax != null
                 ? priceBandMax + Number(activeGmpRow.gmpAmount)
                 : undefined,
-              source: 'Market Quotes',
+              source: formatGmpProvider(activeGmpRow.provider),
               sourceTimestamp: activeGmpRow.sourceTimestamp ? activeGmpRow.sourceTimestamp.toISOString() : undefined,
               history: gmpHistoryPoints,
             }
@@ -382,12 +429,14 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
                 employee: s.employeeSubscription != null && !isNaN(Number(s.employeeSubscription)) ? Number(s.employeeSubscription) : undefined,
                 shareholder: s.shareholderSubscription != null && !isNaN(Number(s.shareholderSubscription)) ? Number(s.shareholderSubscription) : undefined,
                 total: Number(s.totalSubscription),
+                retailAllotmentProbability: s.retailSubscription != null ? Math.max(1, Number(s.retailSubscription)) : undefined,
+                totalDemandInCrores: s.sharesBid != null && priceBandMax != null ? (Number(s.sharesBid) * priceBandMax) / 10_000_000 : undefined,
                 lastUpdated: s.snapshotTimestamp ? s.snapshotTimestamp.toISOString() : undefined,
               }
             : undefined,
-          listing: l && l.listingPrice != null && !isNaN(Number(l.listingPrice))
+          listing: l && Number(l.listingPrice) > 0
             ? {
-                issuePrice: l.issuePrice != null && !isNaN(Number(l.issuePrice)) ? Number(l.issuePrice) : undefined,
+                issuePrice: Number(l.issuePrice) > 0 ? Number(l.issuePrice) : undefined,
                 listingPrice: Number(l.listingPrice),
                 gainLossPercent:
                   l.issuePrice != null && Number(l.issuePrice) > 0
@@ -400,28 +449,13 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         };
       });
 
-    // Bulk fetch live Upstox market quotes for listed IPOs
-    const listedIpos = mapped.filter((item) => item.status === 'LISTED');
-    if (listedIpos.length > 0) {
-      try {
-        const quotesMap = await getBulkMarketQuotes(
-          listedIpos.map((item) => ({ id: item.id, symbol: item.symbol, companyName: item.companyName }))
-        );
-        for (const item of mapped) {
-          if (item.status === 'LISTED' && quotesMap.has(item.id)) {
-            item.marketQuote = quotesMap.get(item.id);
-          }
-        }
-      } catch (err) {
-        console.warn('Error fetching bulk Upstox quotes for listed IPOs:', err instanceof Error ? err.message : err);
-      }
-    }
+    await readMarketQuoteSnapshot(mapped.filter((item) => item.status === 'LISTED'));
 
     return mapped.sort(compareIpoByDateAsc);
 
   } catch (err) {
-    console.warn('Neon query failed:', err instanceof Error ? err.message : err);
-    return [];
+    console.warn('Neon IPO catalog query failed');
+    throw new Error('Unable to load IPOs from Neon', { cause: err });
   }
 }
 
@@ -563,8 +597,7 @@ export async function getRecentAllotmentIpos(options?: {
 /**
  * Server-side / Database query for Past IPOs:
  * Enforces the strict 7-day listing window strictly in SQL:
- * - status = 'LISTED'
- * - listing_date >= CURRENT_DATE - INTERVAL '7 days'
+ * - listing date is within the last seven days in IST and no later than today
  * - ORDER BY listing_date DESC
  * - Apply selected segment filter (All / Mainboard / SME)
  * - Never returns older IPOs from June, July, or earlier months.
@@ -577,11 +610,12 @@ export async function getRecentPastIpos(options?: {
   }
 
   const category = options?.category || 'ALL';
+  const asOfDate = getISTDateString();
 
   try {
     const whereConditions = [
-      eq(ipos.status, 'LISTED'),
-      sql`${ipoDates.listingDate} >= CURRENT_DATE - INTERVAL '7 days'`,
+      gte(ipoDates.listingDate, getDaysPriorIST(asOfDate, 7)),
+      lte(ipoDates.listingDate, asOfDate),
     ];
 
     if (category === 'MAINBOARD') {
@@ -608,16 +642,14 @@ export async function getRecentPastIpos(options?: {
 
     // Fetch related records strictly for these matched IDs to avoid unnecessary DB usage
     const [matchingGmp, matchingSubs, matchingListings] = await Promise.all([
-      db
-        .select()
-        .from(ipoGmpHistory)
+      selectGmpQuotes()
         .where(inArray(ipoGmpHistory.ipoId, matchedIds))
-        .orderBy(desc(ipoGmpHistory.sourceTimestamp)),
+        .orderBy(desc(ipoGmpHistory.sourceTimestamp), desc(ipoGmpHistory.fetchedTimestamp)),
       db
         .select()
         .from(ipoSubscriptionHistory)
         .where(inArray(ipoSubscriptionHistory.ipoId, matchedIds))
-        .orderBy(desc(ipoSubscriptionHistory.snapshotTimestamp)),
+        .orderBy(desc(ipoSubscriptionHistory.snapshotTimestamp), desc(ipoSubscriptionHistory.fetchedTimestamp)),
       db
         .select()
         .from(ipoListingResults)
@@ -625,10 +657,10 @@ export async function getRecentPastIpos(options?: {
     ]);
 
     // Map by ipoId
-    const gmpHistoryMap = new Map<string, typeof ipoGmpHistory.$inferSelect[]>();
-    for (const g of matchingGmp) {
-      if (!gmpHistoryMap.has(g.ipoId)) gmpHistoryMap.set(g.ipoId, []);
-      gmpHistoryMap.get(g.ipoId)!.push(g);
+    const gmpHistoryMap = new Map<string, GmpQuote[]>();
+    for (const { quote, provider } of matchingGmp) {
+      if (!gmpHistoryMap.has(quote.ipoId)) gmpHistoryMap.set(quote.ipoId, []);
+      gmpHistoryMap.get(quote.ipoId)!.push({ ...quote, provider });
     }
 
     const subsMap = new Map<string, typeof ipoSubscriptionHistory.$inferSelect>();
@@ -648,13 +680,14 @@ export async function getRecentPastIpos(options?: {
       const l = listingMap.get(item.id);
 
       const validGmpRows = ipoGmpRows.filter((row) => {
+        if (!isBeforeListing(row.sourceTimestamp, formatDateToIST(d?.listingDate))) return false;
         if (row.gmpAmount == null || isNaN(Number(row.gmpAmount))) return false;
         const amt = Number(row.gmpAmount);
         const pct = Number(row.gmpPercentage || 0);
-        return !(amt === 0 && pct === 0);
+        return amt !== 0 || pct !== 0 || row.provider === 'ipo_guru' || row.provider === 'ipo_alerts';
       });
 
-      const activeGmpRow = validGmpRows.length > 0 ? validGmpRows[0] : (ipoGmpRows.length > 0 ? ipoGmpRows[0] : null);
+      const activeGmpRow = validGmpRows[0] ?? null;
       const gmpHistoryPoints: IpoGmpPoint[] = validGmpRows.map((row) => ({
         date: formatDateToIST(row.sourceTimestamp) || (row.sourceTimestamp ? row.sourceTimestamp.toISOString().split('T')[0] : '—'),
         gmpAmount: Number(row.gmpAmount),
@@ -681,9 +714,11 @@ export async function getRecentPastIpos(options?: {
         slug: item.slug,
         category: item.category === 'SME' ? 'SME' : 'MAINBOARD',
         status: 'LISTED',
+        feedStage: 'PAST',
+        pastDate: listingDate,
         priceBandMin,
         priceBandMax,
-        issuePrice: l?.issuePrice != null && !isNaN(Number(l.issuePrice))
+        issuePrice: l && Number(l.issuePrice) > 0
           ? Number(l.issuePrice)
           : priceBandMin && priceBandMax && priceBandMin === priceBandMax
           ? priceBandMax
@@ -725,9 +760,10 @@ export async function getRecentPastIpos(options?: {
                 : priceBandMax != null
                 ? priceBandMax + Number(activeGmpRow.gmpAmount)
                 : undefined,
-              source: 'Market Quotes',
+              source: formatGmpProvider(activeGmpRow.provider),
               sourceTimestamp: activeGmpRow.sourceTimestamp ? activeGmpRow.sourceTimestamp.toISOString() : undefined,
               history: gmpHistoryPoints,
+                estimatedGainPercent: priceBandMax && Number(priceBandMax) > 0 ? ((Number(priceBandMax) + Number(activeGmpRow.gmpAmount) - Number(priceBandMax)) / Number(priceBandMax)) * 100 : undefined,
             }
           : undefined,
         subscription: s && s.totalSubscription != null && !isNaN(Number(s.totalSubscription))
@@ -743,9 +779,9 @@ export async function getRecentPastIpos(options?: {
               lastUpdated: s.snapshotTimestamp ? s.snapshotTimestamp.toISOString() : undefined,
             }
           : undefined,
-        listing: l && l.listingPrice != null && !isNaN(Number(l.listingPrice))
+        listing: l && Number(l.listingPrice) > 0
           ? {
-              issuePrice: l.issuePrice != null && !isNaN(Number(l.issuePrice)) ? Number(l.issuePrice) : undefined,
+              issuePrice: Number(l.issuePrice) > 0 ? Number(l.issuePrice) : undefined,
               listingPrice: Number(l.listingPrice),
               gainLossPercent:
                 l.issuePrice != null && Number(l.issuePrice) > 0
@@ -758,19 +794,7 @@ export async function getRecentPastIpos(options?: {
       };
     });
 
-    // Bulk fetch live Upstox market quotes for listed IPOs
-    try {
-      const quotesMap = await getBulkMarketQuotes(
-        items.map((item) => ({ id: item.id, symbol: item.symbol, companyName: item.companyName }))
-      );
-      for (const item of items) {
-        if (quotesMap.has(item.id)) {
-          item.marketQuote = quotesMap.get(item.id);
-        }
-      }
-    } catch (err) {
-      console.warn('Error fetching quotes for past IPOs:', err);
-    }
+    await readMarketQuoteSnapshot(items);
 
     return items;
   } catch (err) {
