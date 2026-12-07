@@ -16,6 +16,7 @@ import {
   NormalizedGmpPayload,
   NormalizedSubscriptionPayload,
 } from './types';
+import type { IpoSourceMetadata } from './canonical';
 
 export interface ExistingIpoRecord {
   companyName: string;
@@ -47,6 +48,7 @@ export interface ExistingIpoRecord {
   description: string | null;
   strengths: unknown;
   risks: unknown;
+  sourceMetadata: unknown;
 }
 
 export interface ExistingIpoDatesRecord {
@@ -166,6 +168,7 @@ export function mergeIpoRecord(
     risks: incoming.risks && incoming.risks.length > 0
       ? incoming.risks
       : (existing?.risks ?? null),
+    sourceMetadata: existing?.sourceMetadata ?? {},
   };
 }
 

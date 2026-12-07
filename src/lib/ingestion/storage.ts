@@ -12,6 +12,7 @@ import {
   ipoSubscriptionHistory,
   ipoListingResults,
   ingestionLogs,
+  ipoStagingRecords,
 } from '@/db/schema';
 import { eq, desc, and } from 'drizzle-orm';
 import {
@@ -31,6 +32,7 @@ import {
   mergeGmpSnapshot,
   mergeListingResults,
 } from './merger';
+import { DOCUMENT_FIELDS, isCanonicalIpo, isOfficialDocumentPayload, stageFingerprint, type IpoSourceMetadata } from './canonical';
 
 export interface StorageIngestionPayload {
   providerId: string;
@@ -146,11 +148,51 @@ export async function saveIngestionDataToNeon(
       }
 
       const item = validation.data;
+      if (!isCanonicalIpo(item)) {
+        const fingerprint = stageFingerprint(item);
+        await db.insert(ipoStagingRecords).values({
+          fingerprint,
+          providerId,
+          companyName: item.companyName,
+          symbol: item.symbol,
+          isin: item.isin,
+          reason: 'Missing canonical ISIN or exchange symbol',
+          payload: item,
+          lastSeenAt: fetchedAt,
+        }).onConflictDoUpdate({
+          target: ipoStagingRecords.fingerprint,
+          set: { providerId, companyName: item.companyName, symbol: item.symbol, isin: item.isin, payload: item, lastSeenAt: fetchedAt },
+        });
+        if (existingIpo) {
+          await db.update(ipos).set({ isArchived: true, updatedAt: fetchedAt }).where(eq(ipos.id, existingIpo.id));
+        }
+        continue;
+      }
       const retentionDate = item.dates.listingDate ?? existingDates?.listingDate;
       if (retentionDate && retentionDate <= listingCutoff) continue;
 
       // 1. Field-level non-destructive merge of IPO core fields
       const mergedIpo = mergeIpoRecord(existingIpo, item);
+      mergedIpo.isArchived = false;
+      const priorMetadata = (existingIpo?.sourceMetadata ?? {}) as IpoSourceMetadata;
+      const officialDocument = isOfficialDocumentPayload(item);
+      const sourceMetadata: IpoSourceMetadata = { fields: { ...(priorMetadata.fields ?? {}) } };
+      for (const field of DOCUMENT_FIELDS) {
+        const value = item[field];
+        if (value == null) continue;
+        const previous = sourceMetadata.fields?.[field];
+        if (previous?.official && !officialDocument) {
+          (mergedIpo as unknown as Record<string, unknown>)[field] = existingIpo?.[field] ?? null;
+          continue;
+        }
+        sourceMetadata.fields![field] = {
+          provider: providerId,
+          source: item.rhpUrl || item.drhpUrl || providerName,
+          official: officialDocument,
+          fetchedAt: fetchedAt.toISOString(),
+        };
+      }
+      mergedIpo.sourceMetadata = sourceMetadata;
 
       // Upsert into ipos table matching on unique slug
       const [upsertedIpo] = await db
@@ -185,6 +227,7 @@ export async function saveIngestionDataToNeon(
           description: mergedIpo.description,
           strengths: mergedIpo.strengths,
           risks: mergedIpo.risks,
+          sourceMetadata: mergedIpo.sourceMetadata,
           updatedAt: fetchedAt,
         })
         .onConflictDoUpdate({
@@ -218,6 +261,7 @@ export async function saveIngestionDataToNeon(
             description: mergedIpo.description,
             strengths: mergedIpo.strengths,
             risks: mergedIpo.risks,
+            sourceMetadata: mergedIpo.sourceMetadata,
             updatedAt: fetchedAt,
           },
         })

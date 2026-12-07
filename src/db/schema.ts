@@ -150,6 +150,7 @@ export const ipos = pgTable(
     aiSourceHash: varchar('ai_source_hash', { length: 64 }),
     aiGeneratedAt: timestamp('ai_generated_at', { withTimezone: true }),
     aiModelVersion: varchar('ai_model_version', { length: 50 }),
+    sourceMetadata: jsonb('source_metadata').default({}).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -161,6 +162,19 @@ export const ipos = pgTable(
     index('idx_ipos_status_category').on(table.status, table.category),
   ]
 );
+
+export const ipoStagingRecords = pgTable('ipo_staging_records', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  fingerprint: varchar('fingerprint', { length: 500 }).notNull().unique(),
+  providerId: varchar('provider_id', { length: 100 }).notNull(),
+  companyName: varchar('company_name', { length: 255 }).notNull(),
+  symbol: varchar('symbol', { length: 50 }),
+  isin: varchar('isin', { length: 20 }),
+  reason: varchar('reason', { length: 255 }).notNull(),
+  payload: jsonb('payload').notNull(),
+  firstSeenAt: timestamp('first_seen_at', { withTimezone: true }).defaultNow().notNull(),
+  lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [index('idx_ipo_staging_last_seen').on(table.lastSeenAt)]);
 
 // IPO Dates Table
 export const ipoDates = pgTable('ipo_dates', {
