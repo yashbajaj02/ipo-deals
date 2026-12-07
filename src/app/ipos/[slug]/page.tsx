@@ -265,6 +265,8 @@ export default function IpoDetailPage({ params }: PageProps) {
                   const awaitingPrice = field === 'issuePrice' && (currentIpo.status === 'OPEN' || currentIpo.status === 'UPCOMING');
                   const research = awaitingPrice ? undefined : currentIpo.issueResearch?.[field];
                   const value = providerValue ?? research?.value ?? (field === 'issuePrice' ? 'Awaiting confirmation' : 'Unavailable');
+                  const provenanceField = field === 'freshIssue' ? 'freshIssueCrores' : field === 'offerForSale' ? 'ofsCrores' : field;
+                  const provenance = currentIpo.sourceMetadata?.fields?.[provenanceField];
                   return (
                     <div key={field} className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
                       <dt className="text-slate-500 dark:text-slate-400 text-[10px]">{label}</dt>
@@ -276,6 +278,7 @@ export default function IpoDetailPage({ params }: PageProps) {
                           </a>
                         ) : value}
                         {!providerValue && research?.approximate && <span className="ml-1.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">Approx. (AI)</span>}
+                        {provenance && <span className="mt-1 block text-[10px] font-medium text-slate-400 dark:text-slate-500">Source: {provenance.official ? 'Official exchange document' : provenance.provider}</span>}
                       </dd>
                     </div>
                   );
