@@ -93,6 +93,7 @@ export interface IpoItem {
   aiResearchSources?: Array<{ title: string; url: string }>;
   issueResearch?: IssueResearch;
   researchProviders?: { about?: string | null; issue?: Partial<Record<keyof IssueResearch, string>> };
+  sourceMetadata?: { fields?: Record<string, { provider: string; source: string; official: boolean; fetchedAt: string }> };
   strengths?: string[];
   risks?: string[];
   dates: IpoDatesData;

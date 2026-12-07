@@ -16,6 +16,7 @@ import { compareIpoByDateAsc } from '@/lib/utils';
 import { readMarketQuoteSnapshot } from './market-quote-snapshot';
 import { readResearchSummary } from './research-summary';
 import { calculateIpoActionScore } from '@/lib/services/ipo-action-engine';
+import { isCanonicalIpo } from '@/lib/ingestion/canonical';
 export { compareIpoByDateAsc };
 
 function formatGmpProvider(provider: string | null): string | undefined {
@@ -187,7 +188,7 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
     const asOfDate = getISTDateString();
     const activityCutoff = getDaysPriorIST(asOfDate, 7);
     const mapped: IpoItem[] = allIpos.flatMap((item) => {
-      if (item.isArchived) return [];
+      if (item.isArchived || !isCanonicalIpo(item)) return [];
       const d = datesMap.get(item.id);
       const ipoGmpRows = gmpHistoryMap.get(item.id) || [];
       const s = subsMap.get(item.id);
@@ -393,6 +394,7 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         aiResearchSources: research.sources,
         issueResearch: research.issue,
         researchProviders: research.providers,
+        sourceMetadata: item.sourceMetadata as IpoItem['sourceMetadata'],
         strengths: Array.isArray(item.strengths) ? (item.strengths as string[]) : undefined,
         risks: Array.isArray(item.risks) ? (item.risks as string[]) : undefined,
         dates: {
