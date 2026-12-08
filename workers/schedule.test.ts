@@ -138,6 +138,10 @@ test('Scheduler: four GMP snapshot crons map to gmp mode', () => {
   }
 });
 
+test('Scheduler: subscription refresh cron maps to subscription mode', () => {
+  assert.equal(determineScheduledMode({ cron: '30 4,6,8,10,12 * * *', type: 'cron', scheduledTime: Date.now() }).mode, 'subscription');
+});
+
 test('Scheduler: weekday post-market cron maps to cmp mode', () => {
   assert.equal(determineScheduledMode({ cron: '15 10 * * 1-5', type: 'cron', scheduledTime: Date.now() }).mode, 'cmp');
 });

@@ -27,7 +27,7 @@ export interface QuotaLockoutInfo {
 }
 
 export interface IngestionOptions {
-  mode?: 'full' | 'static' | 'dynamic' | 'cleanup' | 'gmp' | 'cmp';
+  mode?: 'full' | 'static' | 'dynamic' | 'cleanup' | 'gmp' | 'subscription' | 'cmp';
   resetQuotaBeforeRun?: boolean;
   useReservedQuota?: boolean;
 }
@@ -165,7 +165,7 @@ export class FallbackProviderService {
     // --------------------------------------------------------------------------
     // 1. EXECUTE IPO ALERTS (Active Provider - Static / Full mode only)
     // --------------------------------------------------------------------------
-    const shouldRunAlerts = mode === 'full' || mode === 'static';
+    const shouldRunAlerts = mode === 'full' || mode === 'static' || mode === 'gmp' || mode === 'subscription';
 
     // Upstox is the primary lifecycle/detail feed when explicitly enabled.
     if (shouldRunAlerts && this.upstox.isConfigured() && usageTracker.hasQuota(this.upstox.providerId, options?.useReservedQuota === true)) {
@@ -193,7 +193,7 @@ export class FallbackProviderService {
     }
 
     // IPOGMP247 is used only for mainboard basic catalog/timeline fields.
-    if (shouldRunAlerts && this.ipogmp247.isConfigured() && usageTracker.hasQuota(this.ipogmp247.providerId, options?.useReservedQuota === true)) {
+    if ((mode === 'full' || mode === 'static') && this.ipogmp247.isConfigured() && usageTracker.hasQuota(this.ipogmp247.providerId, options?.useReservedQuota === true)) {
       try {
         const iposList = await this.ipogmp247.fetchIpos();
         const saveResult = await saveIngestionDataToNeon({ providerId: this.ipogmp247.providerId, providerName: this.ipogmp247.providerName, ipos: iposList, gmpData: [], subscriptionData: [], fetchedAt });
@@ -212,7 +212,7 @@ export class FallbackProviderService {
         detailsMap.ipogmp247 = { status: 'error', error: err instanceof Error ? err.message : String(err) };
         await recordIngestionFailureLog({ providerId: this.ipogmp247.providerId, providerName: this.ipogmp247.providerName, error: err instanceof Error ? err.message : String(err), statusCode: limited ? err.statusCode : 500, rateLimited: limited, attemptedAt: fetchedAt });
       }
-    } else if (shouldRunAlerts) {
+    } else if (mode === 'full' || mode === 'static') {
       detailsMap.ipogmp247 = { status: 'skipped', reason: !this.ipogmp247.isConfigured() ? 'API key not configured' : 'Quota lockout active' };
     }
 
@@ -220,8 +220,8 @@ export class FallbackProviderService {
       try {
         const [iposList, gmpData, subscriptionData] = await Promise.all([
           this.ipoAlerts.fetchIpos(),
-          Promise.resolve([]),
-          mode === 'static' ? Promise.resolve([]) : this.ipoAlerts.fetchSubscriptionData(),
+          mode === 'gmp' ? this.ipoAlerts.fetchGmpData() : Promise.resolve([]),
+          mode === 'subscription' ? this.ipoAlerts.fetchSubscriptionData() : Promise.resolve([]),
         ]);
 
         if (iposList && iposList.length > 0) {

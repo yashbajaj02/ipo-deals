@@ -77,7 +77,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let bodyOptions: { mode?: 'full' | 'static' | 'dynamic' | 'cleanup' | 'gmp' | 'cmp' | 'lifecycle' | 'research'; resetQuotaBeforeRun?: boolean; useReservedQuota?: boolean; source?: string; slug?: string } = {};
+  let bodyOptions: { mode?: 'full' | 'static' | 'dynamic' | 'cleanup' | 'gmp' | 'subscription' | 'cmp' | 'lifecycle' | 'research'; resetQuotaBeforeRun?: boolean; useReservedQuota?: boolean; source?: string; slug?: string } = {};
   try {
     const json = await req.json();
     bodyOptions = json || {};
