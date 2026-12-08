@@ -4,7 +4,7 @@ export interface ScheduledEvent {
   scheduledTime: number;
 }
 
-export type ScheduledMode = 'full' | 'static' | 'dynamic' | 'cleanup' | 'research' | 'gmp' | 'cmp' | 'lifecycle';
+export type ScheduledMode = 'full' | 'static' | 'dynamic' | 'cleanup' | 'research' | 'gmp' | 'subscription' | 'cmp' | 'lifecycle';
 
 export interface ScheduledEvaluation {
   mode: ScheduledMode;
@@ -43,6 +43,8 @@ export function determineScheduledMode(event: ScheduledEvent): ScheduledEvaluati
     mode = 'research';
   } else if (['0 4 * * *', '0 8 * * *', '0 12 * * *', '0 16 * * *'].includes(cron)) {
     mode = 'gmp';
+  } else if (cron === '30 4,6,8,10,12 * * *') {
+    mode = 'subscription';
   } else if (cron === '35 18 * * *') {
     mode = 'lifecycle';
   } else if (cron === '15 10 * * 1-5') {
