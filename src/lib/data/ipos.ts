@@ -25,6 +25,13 @@ function formatGmpProvider(provider: string | null): string | undefined {
   return provider ?? undefined;
 }
 
+function normalizeCompanyIdentity(value: string | null | undefined): string {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/\b(limited|ltd|private|india)\b/g, '')
+    .replace(/[^a-z0-9]/g, '');
+}
+
 function selectGmpQuotes() {
   return db
     .select({ quote: ipoGmpHistory, provider: dataSources.providerName })
@@ -184,15 +191,27 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
       if (!actionScoresMap.has(a.ipoId)) actionScoresMap.set(a.ipoId, a);
     }
 
+    // Providers frequently publish the same IPO with different slugs or legal suffixes.
+    // Reconcile related rows at read time so yesterday's GMP/subscription snapshot remains
+    // visible on today's canonical row without spending another provider request.
+    const relatedIdsByCompany = new Map<string, string[]>();
+    for (const item of allIpos) {
+      const key = normalizeCompanyIdentity(item.companyName);
+      if (!key) continue;
+      relatedIdsByCompany.set(key, [...(relatedIdsByCompany.get(key) ?? []), item.id]);
+    }
+
     // Map Neon DB records to IpoItem interface
     const asOfDate = getISTDateString();
     const activityCutoff = getDaysPriorIST(asOfDate, 7);
     const mapped: IpoItem[] = allIpos.flatMap((item) => {
       if (item.isArchived || !isCanonicalIpo(item)) return [];
       const d = datesMap.get(item.id);
-      const ipoGmpRows = gmpHistoryMap.get(item.id) || [];
-      const s = subsMap.get(item.id);
-      const l = listingMap.get(item.id);
+      const relatedIds = relatedIdsByCompany.get(normalizeCompanyIdentity(item.companyName)) ?? [item.id];
+      const ipoGmpRows = relatedIds.flatMap((id) => gmpHistoryMap.get(id) || [])
+        .sort((a, b) => b.sourceTimestamp.getTime() - a.sourceTimestamp.getTime());
+      const s = relatedIds.map((id) => subsMap.get(id)).find(Boolean);
+      const l = relatedIds.map((id) => listingMap.get(id)).find(Boolean);
 
       // Filter out invalid or artificial zero fallback GMP records
       const validGmpRows = ipoGmpRows.filter((row) => {
