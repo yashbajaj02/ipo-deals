@@ -131,7 +131,11 @@ export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps
     return '—';
   };
 
-  const issuePrice = ipo.listing?.issuePrice ?? ipo.issuePrice;
+  // Listed rows may lack a separately persisted final issue price when the
+  // listing feed was unavailable. The cap price is the safe, source-backed
+  // fallback; never fabricate listing or CMP values.
+  const issuePrice = ipo.listing?.issuePrice ?? ipo.issuePrice ??
+    (ipo.status === 'LISTED' ? ipo.priceBandMax : undefined);
   const listingData = formatPriceReturn(ipo.listing?.listingPrice, issuePrice);
   const currentData = formatPriceReturn(ipo.marketQuote?.ltp, issuePrice);
 
