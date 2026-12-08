@@ -14,7 +14,7 @@ import {
   ingestionLogs,
   ipoStagingRecords,
 } from '@/db/schema';
-import { eq, desc, and } from 'drizzle-orm';
+import { eq, desc, and, or, isNotNull } from 'drizzle-orm';
 import {
   NormalizedIpoPayload,
   NormalizedGmpPayload,
@@ -106,7 +106,11 @@ export async function saveIngestionDataToNeon(
       const [existingIpo] = await db
         .select()
         .from(ipos)
-        .where(eq(ipos.slug, rawItem.slug))
+        .where(or(
+          eq(ipos.slug, rawItem.slug),
+          ...(rawItem.isin ? [and(isNotNull(ipos.isin), eq(ipos.isin, rawItem.isin))] : []),
+          ...(rawItem.symbol ? [and(isNotNull(ipos.symbol), eq(ipos.symbol, rawItem.symbol))] : []),
+        ))
         .limit(1);
 
       let existingDates: typeof ipoDates.$inferSelect | undefined = undefined;
@@ -172,6 +176,10 @@ export async function saveIngestionDataToNeon(
       if (retentionDate && retentionDate <= listingCutoff) continue;
 
       // 1. Field-level non-destructive merge of IPO core fields
+      // Keep the first canonical slug stable when a provider changes its slug.
+      if (existingIpo?.slug && (existingIpo.isin === item.isin || existingIpo.symbol === item.symbol)) {
+        item.slug = existingIpo.slug;
+      }
       const mergedIpo = mergeIpoRecord(existingIpo, item);
       mergedIpo.isArchived = false;
       const priorMetadata = (existingIpo?.sourceMetadata ?? {}) as IpoSourceMetadata;
