@@ -88,6 +88,8 @@ export interface IpoItem {
   registrar?: string;
   registrarUrl?: string;
   logoUrl?: string;
+  logoSource?: string;
+  logoFetchedAt?: string;
   description?: string;
   aiDescription?: string;
   aiResearchSources?: Array<{ title: string; url: string }>;

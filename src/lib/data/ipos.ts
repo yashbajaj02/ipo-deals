@@ -408,6 +408,8 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         registrar: item.registrar || undefined,
         registrarUrl: item.registrarUrl || undefined,
         logoUrl: item.logoUrl || undefined,
+        logoSource: item.logoSource || undefined,
+        logoFetchedAt: item.logoFetchedAt ? item.logoFetchedAt.toISOString() : undefined,
         description: item.description || undefined,
         aiDescription: research.text,
         aiResearchSources: research.sources,
@@ -475,7 +477,7 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
     return mapped.sort(compareIpoByDateAsc);
 
   } catch (err) {
-    console.warn('Neon IPO catalog query failed');
+    console.warn('Neon IPO catalog query failed:', err);
     throw new Error('Unable to load IPOs from Neon', { cause: err });
   }
 }
@@ -759,6 +761,8 @@ export async function getRecentPastIpos(options?: {
         registrar: item.registrar || undefined,
         registrarUrl: item.registrarUrl || undefined,
         logoUrl: item.logoUrl || undefined,
+        logoSource: item.logoSource || undefined,
+        logoFetchedAt: item.logoFetchedAt ? item.logoFetchedAt.toISOString() : undefined,
         description: item.description || undefined,
         strengths: Array.isArray(item.strengths) ? (item.strengths as string[]) : undefined,
         risks: Array.isArray(item.risks) ? (item.risks as string[]) : undefined,
