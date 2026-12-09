@@ -45,6 +45,8 @@ export interface ExistingIpoRecord {
   registrar: string | null;
   registrarUrl: string | null;
   logoUrl: string | null;
+  logoSource: string | null;
+  logoFetchedAt: Date | null;
   description: string | null;
   strengths: unknown;
   risks: unknown;
@@ -159,6 +161,8 @@ export function mergeIpoRecord(
     logoUrl: incoming.logoUrl && incoming.logoUrl.trim().length > 0
       ? incoming.logoUrl.trim()
       : (existing?.logoUrl ?? null),
+    logoSource: existing?.logoSource ?? null,
+    logoFetchedAt: existing?.logoFetchedAt ?? null,
     description: incoming.description && incoming.description.trim().length > 0
       ? incoming.description.trim()
       : (existing?.description ?? null),

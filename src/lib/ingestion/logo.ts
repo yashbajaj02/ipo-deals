@@ -1,4 +1,5 @@
 const ISIN_PATTERN = /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/i;
+const logoCache = new Map<string, string | null>();
 
 async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
   const controller = new AbortController();
@@ -24,6 +25,11 @@ export async function getIpoLogoUrl({
   companyName?: string | null;
   fallbackUrl?: string | null;
 }): Promise<string | null> {
+  const cacheKey = [isin, symbol, brandSlug, companyName]
+    .map((value) => String(value ?? '').trim().toLowerCase())
+    .join('|');
+  if (cacheKey && logoCache.has(cacheKey)) return logoCache.get(cacheKey) ?? null;
+  let resolved: string | null = null;
   if (isin && ISIN_PATTERN.test(isin)) {
     const base = `https://company-logo.shareperks.in/logo/${encodeURIComponent(isin.toUpperCase())}`;
     try {
@@ -31,11 +37,44 @@ export async function getIpoLogoUrl({
       if (metadata.ok) {
         const icon = `${base}/icon.svg`;
         const iconResponse = await fetchWithTimeout(icon, { method: 'HEAD' });
-        if (iconResponse.ok) return icon;
+        if (iconResponse.ok) resolved = icon;
       }
     } catch {
       // Continue to the next free source.
     }
+  }
+
+  if (resolved) {
+    logoCache.set(cacheKey, resolved);
+    return resolved;
+  }
+
+  const brandfetchClientId = process.env.BRANDFETCH_CLIENT_ID?.trim();
+  if (brandfetchClientId) {
+    for (const query of [symbol, companyName, brandSlug].filter((value): value is string => Boolean(value?.trim()))) {
+      try {
+        const searchUrl = `https://api.brandfetch.io/v2/search/${encodeURIComponent(query.trim())}?c=${encodeURIComponent(brandfetchClientId)}`;
+        const response = await fetchWithTimeout(searchUrl, { headers: { Accept: 'application/json' } });
+        if (!response.ok) continue;
+        const results = await response.json() as Array<{ icon?: unknown; domain?: unknown; name?: unknown }>;
+        const match = Array.isArray(results) ? results.find((result) => typeof result.icon === 'string' || typeof result.domain === 'string') : undefined;
+        if (typeof match?.icon === 'string' && match.icon.startsWith('https://')) {
+          resolved = match.icon;
+          break;
+        }
+        if (typeof match?.domain === 'string' && match.domain.trim()) {
+          resolved = `https://cdn.brandfetch.io/${encodeURIComponent(match.domain.trim())}/icon?c=${encodeURIComponent(brandfetchClientId)}`;
+          break;
+        }
+      } catch {
+        // Continue to the other free logo sources.
+      }
+    }
+  }
+
+  if (resolved) {
+    logoCache.set(cacheKey, resolved);
+    return resolved;
   }
 
   for (const key of [symbol, brandSlug, companyName].filter((value): value is string => Boolean(value?.trim()))) {
@@ -46,11 +85,16 @@ export async function getIpoLogoUrl({
         method: 'GET',
         headers: apiKey ? { 'x-api-key': apiKey } : undefined,
       });
-      if (response.ok) return url;
+      if (response.ok) {
+        resolved = url;
+        break;
+      }
     } catch {
       // Continue to the configured fallback or initials badge.
     }
   }
 
-  return fallbackUrl ?? null;
+  resolved = resolved ?? fallbackUrl ?? null;
+  logoCache.set(cacheKey, resolved);
+  return resolved;
 }

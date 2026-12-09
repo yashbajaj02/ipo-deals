@@ -143,6 +143,8 @@ export const ipos = pgTable(
     registrar: varchar('registrar', { length: 255 }),
     registrarUrl: text('registrar_url'),
     logoUrl: text('logo_url'),
+    logoSource: varchar('logo_source', { length: 50 }),
+    logoFetchedAt: timestamp('logo_fetched_at', { withTimezone: true }),
     description: text('description'),
     strengths: jsonb('strengths'),
     risks: jsonb('risks'),

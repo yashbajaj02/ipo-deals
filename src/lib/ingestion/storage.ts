@@ -127,14 +127,25 @@ export async function saveIngestionDataToNeon(
       // Resolve a logo only when neither the provider nor Neon already has one.
       // This is deliberately before validation so the verified URL is persisted
       // with the same IPO upsert and is not fetched on every read.
-      const itemForValidation = rawItem.logoUrl || existingIpo?.logoUrl
-        ? rawItem
-        : { ...rawItem, logoUrl: await getIpoLogoUrl({
-            isin: rawItem.isin,
-            symbol: rawItem.symbol,
-            brandSlug: rawItem.slug,
-            companyName: rawItem.companyName,
-          }) };
+      let resolvedLogoUrl = rawItem.logoUrl || existingIpo?.logoUrl || null;
+      let resolvedLogoSource = existingIpo?.logoSource || (rawItem.logoUrl ? providerId : null);
+      if (!resolvedLogoUrl) {
+        resolvedLogoUrl = await getIpoLogoUrl({
+          isin: rawItem.isin,
+          symbol: rawItem.symbol,
+          brandSlug: rawItem.slug,
+          companyName: rawItem.companyName,
+        });
+        if (resolvedLogoUrl) {
+          resolvedLogoSource = resolvedLogoUrl.includes('brandfetch') ? 'brandfetch'
+            : resolvedLogoUrl.includes('shareperks') ? 'shareperks'
+            : resolvedLogoUrl.includes('dharun') ? 'dharun'
+            : 'provider';
+        }
+      }
+      const itemForValidation = resolvedLogoUrl
+        ? { ...rawItem, logoUrl: resolvedLogoUrl }
+        : rawItem;
 
       // Run validation with existing DB context
       const validation = validateIpoPayload(
@@ -195,6 +206,8 @@ export async function saveIngestionDataToNeon(
       }
       const mergedIpo = mergeIpoRecord(existingIpo, item);
       mergedIpo.isArchived = false;
+      mergedIpo.logoSource = resolvedLogoSource;
+      mergedIpo.logoFetchedAt = existingIpo?.logoFetchedAt ?? (resolvedLogoUrl ? fetchedAt : null);
       const priorMetadata = (existingIpo?.sourceMetadata ?? {}) as IpoSourceMetadata;
       const officialDocument = isOfficialDocumentPayload(item);
       const sourceMetadata: IpoSourceMetadata = { fields: { ...(priorMetadata.fields ?? {}) } };
@@ -245,6 +258,8 @@ export async function saveIngestionDataToNeon(
           registrar: mergedIpo.registrar,
           registrarUrl: mergedIpo.registrarUrl,
           logoUrl: mergedIpo.logoUrl,
+          logoSource: mergedIpo.logoSource,
+          logoFetchedAt: mergedIpo.logoFetchedAt,
           description: mergedIpo.description,
           strengths: mergedIpo.strengths,
           risks: mergedIpo.risks,
@@ -279,6 +294,8 @@ export async function saveIngestionDataToNeon(
             registrar: mergedIpo.registrar,
             registrarUrl: mergedIpo.registrarUrl,
             logoUrl: mergedIpo.logoUrl,
+            logoSource: mergedIpo.logoSource,
+            logoFetchedAt: mergedIpo.logoFetchedAt,
             description: mergedIpo.description,
             strengths: mergedIpo.strengths,
             risks: mergedIpo.risks,
