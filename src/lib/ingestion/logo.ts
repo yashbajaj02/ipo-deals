@@ -15,11 +15,13 @@ export async function getIpoLogoUrl({
   isin,
   symbol,
   brandSlug,
+  companyName,
   fallbackUrl,
 }: {
   isin?: string | null;
   symbol?: string | null;
   brandSlug?: string | null;
+  companyName?: string | null;
   fallbackUrl?: string | null;
 }): Promise<string | null> {
   if (isin && ISIN_PATTERN.test(isin)) {
@@ -36,12 +38,12 @@ export async function getIpoLogoUrl({
     }
   }
 
-  for (const key of [symbol, brandSlug].filter((value): value is string => Boolean(value?.trim()))) {
+  for (const key of [symbol, brandSlug, companyName].filter((value): value is string => Boolean(value?.trim()))) {
     const url = `https://api.dharun.dev/v1/logos/${encodeURIComponent(key.trim())}`;
     try {
       const apiKey = process.env.DHARUN_API_KEY?.trim();
       const response = await fetchWithTimeout(url, {
-        method: 'HEAD',
+        method: 'GET',
         headers: apiKey ? { 'x-api-key': apiKey } : undefined,
       });
       if (response.ok) return url;

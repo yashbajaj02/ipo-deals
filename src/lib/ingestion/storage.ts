@@ -133,6 +133,7 @@ export async function saveIngestionDataToNeon(
             isin: rawItem.isin,
             symbol: rawItem.symbol,
             brandSlug: rawItem.slug,
+            companyName: rawItem.companyName,
           }) };
 
       // Run validation with existing DB context
