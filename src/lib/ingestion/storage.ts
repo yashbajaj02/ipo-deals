@@ -33,6 +33,7 @@ import {
   mergeListingResults,
 } from './merger';
 import { DOCUMENT_FIELDS, isCanonicalIpo, isOfficialDocumentPayload, stageFingerprint, type IpoSourceMetadata } from './canonical';
+import { getIpoLogoUrl } from './logo';
 
 export interface StorageIngestionPayload {
   providerId: string;
@@ -123,9 +124,20 @@ export async function saveIngestionDataToNeon(
         existingDates = foundDates;
       }
 
+      // Resolve a logo only when neither the provider nor Neon already has one.
+      // This is deliberately before validation so the verified URL is persisted
+      // with the same IPO upsert and is not fetched on every read.
+      const itemForValidation = rawItem.logoUrl || existingIpo?.logoUrl
+        ? rawItem
+        : { ...rawItem, logoUrl: await getIpoLogoUrl({
+            isin: rawItem.isin,
+            symbol: rawItem.symbol,
+            brandSlug: rawItem.slug,
+          }) };
+
       // Run validation with existing DB context
       const validation = validateIpoPayload(
-        rawItem,
+        itemForValidation,
         existingIpo
           ? {
               status: existingIpo.status,
