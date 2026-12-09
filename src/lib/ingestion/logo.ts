@@ -39,7 +39,11 @@ export async function getIpoLogoUrl({
   for (const key of [symbol, brandSlug].filter((value): value is string => Boolean(value?.trim()))) {
     const url = `https://api.dharun.dev/v1/logos/${encodeURIComponent(key.trim())}`;
     try {
-      const response = await fetchWithTimeout(url, { method: 'HEAD' });
+      const apiKey = process.env.DHARUN_API_KEY?.trim();
+      const response = await fetchWithTimeout(url, {
+        method: 'HEAD',
+        headers: apiKey ? { 'x-api-key': apiKey } : undefined,
+      });
       if (response.ok) return url;
     } catch {
       // Continue to the configured fallback or initials badge.
