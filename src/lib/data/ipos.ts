@@ -29,7 +29,19 @@ function normalizeCompanyIdentity(value: string | null | undefined): string {
   return String(value ?? '')
     .toLowerCase()
     .replace(/\b(limited|ltd|private|india)\b/g, '')
-    .replace(/[^a-z0-9]/g, '');
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((token) => token.length > 4 && token.endsWith('s') ? token.slice(0, -1) : token)
+    .join('');
+}
+
+function canonicalRecordScore(item: typeof ipos.$inferSelect): number {
+  return (item.isin ? 4 : 0)
+    + (item.symbol && !['UNKNOWN', 'TBD', 'N/A', 'NA'].includes(item.symbol.toUpperCase()) ? 2 : 0)
+    + (item.logoUrl ? 1 : 0)
+    + (item.rhpUrl || item.drhpUrl ? 1 : 0)
+    + (item.updatedAt ? item.updatedAt.getTime() / 1e13 : 0);
 }
 
 function selectGmpQuotes() {
@@ -195,10 +207,16 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
     // Reconcile related rows at read time so yesterday's GMP/subscription snapshot remains
     // visible on today's canonical row without spending another provider request.
     const relatedIdsByCompany = new Map<string, string[]>();
+    const canonicalIdByCompany = new Map<string, string>();
     for (const item of allIpos) {
       const key = normalizeCompanyIdentity(item.companyName);
       if (!key) continue;
       relatedIdsByCompany.set(key, [...(relatedIdsByCompany.get(key) ?? []), item.id]);
+      const currentId = canonicalIdByCompany.get(key);
+      const current = currentId ? allIpos.find((candidate) => candidate.id === currentId) : undefined;
+      if (!current || canonicalRecordScore(item) > canonicalRecordScore(current)) {
+        canonicalIdByCompany.set(key, item.id);
+      }
     }
 
     // Map Neon DB records to IpoItem interface
@@ -206,6 +224,7 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
     const activityCutoff = getDaysPriorIST(asOfDate, 7);
     const mapped: IpoItem[] = allIpos.flatMap((item) => {
       if (item.isArchived || !isCanonicalIpo(item)) return [];
+      if (canonicalIdByCompany.get(normalizeCompanyIdentity(item.companyName)) !== item.id) return [];
       const d = datesMap.get(item.id);
       const relatedIds = relatedIdsByCompany.get(normalizeCompanyIdentity(item.companyName)) ?? [item.id];
       const ipoGmpRows = relatedIds.flatMap((id) => gmpHistoryMap.get(id) || [])
