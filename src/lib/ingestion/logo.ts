@@ -1,15 +1,6 @@
 const ISIN_PATTERN = /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/i;
 const logoCache = new Map<string, string | null>();
 
-function logoSearchTokens(value: string): string[] {
-  return value.toLowerCase()
-    .replace(/&/g, ' and ')
-    .replace(/\b(limited|ltd|private|india|holdings|company|corporation|corporate|technologies|technology)\b/g, ' ')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .split(/\s+/)
-    .filter((token) => token.length >= 3);
-}
-
 async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 2500);
@@ -26,12 +17,14 @@ export async function getIpoLogoUrl({
   symbol,
   brandSlug,
   companyName,
+  officialWebsite,
   fallbackUrl,
 }: {
   isin?: string | null;
   symbol?: string | null;
   brandSlug?: string | null;
   companyName?: string | null;
+  officialWebsite?: string | null;
   fallbackUrl?: string | null;
 }): Promise<string | null> {
   const cacheKey = [isin, symbol, brandSlug, companyName]
@@ -58,42 +51,8 @@ export async function getIpoLogoUrl({
     return resolved;
   }
 
-  const brandfetchClientId = process.env.BRANDFETCH_CLIENT_ID?.trim();
-  if (brandfetchClientId) {
-    for (const query of [symbol, companyName, brandSlug].filter((value): value is string => Boolean(value?.trim()))) {
-      try {
-        const searchUrl = `https://api.brandfetch.io/v2/search/${encodeURIComponent(query.trim())}?c=${encodeURIComponent(brandfetchClientId)}`;
-        const response = await fetchWithTimeout(searchUrl, { headers: { Accept: 'application/json' } });
-        if (!response.ok) continue;
-        const results = await response.json() as Array<{ icon?: unknown; domain?: unknown; name?: unknown }>;
-        const wanted = logoSearchTokens(query);
-        const match = Array.isArray(results)
-          ? results.find((result) => {
-              const name = typeof result.name === 'string' ? logoSearchTokens(result.name) : [];
-              return wanted.length > 0 && wanted.every((token) => name.includes(token))
-                && (typeof result.icon === 'string' || typeof result.domain === 'string');
-            })
-          : undefined;
-        if (typeof match?.icon === 'string' && match.icon.startsWith('https://')) {
-          resolved = match.icon;
-          break;
-        }
-        if (typeof match?.domain === 'string' && match.domain.trim()) {
-          resolved = `https://cdn.brandfetch.io/${encodeURIComponent(match.domain.trim())}/icon?c=${encodeURIComponent(brandfetchClientId)}`;
-          break;
-        }
-      } catch {
-        // Continue to the other free logo sources.
-      }
-    }
-  }
-
-  if (resolved) {
-    logoCache.set(cacheKey, resolved);
-    return resolved;
-  }
-
-  for (const key of [symbol, brandSlug, companyName].filter((value): value is string => Boolean(value?.trim()))) {
+  if (symbol) {
+    const key = symbol.trim().toUpperCase();
     const url = `https://api.dharun.dev/v1/logos/${encodeURIComponent(key.trim())}`;
     try {
       const apiKey = process.env.DHARUN_API_KEY?.trim();
@@ -103,14 +62,27 @@ export async function getIpoLogoUrl({
       });
       if (response.ok) {
         resolved = url;
-        break;
       }
     } catch {
-      // Continue to the configured fallback or initials badge.
+      // Continue to the explicit official website.
+    }
+  }
+
+  if (!resolved && officialWebsite) {
+    try {
+      const domain = new URL(officialWebsite.startsWith('http') ? officialWebsite : `https://${officialWebsite}`).hostname.replace(/^www\./, '');
+      const brandfetchClientId = process.env.BRANDFETCH_CLIENT_ID?.trim();
+      if (brandfetchClientId) {
+        resolved = `https://cdn.brandfetch.io/${encodeURIComponent(domain)}/icon?c=${encodeURIComponent(brandfetchClientId)}`;
+      } else {
+        resolved = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=128`;
+      }
+    } catch {
+      // Invalid provider website; return initials instead.
     }
   }
 
   resolved = resolved ?? fallbackUrl ?? null;
-  logoCache.set(cacheKey, resolved);
+  if (resolved) logoCache.set(cacheKey, resolved);
   return resolved;
 }

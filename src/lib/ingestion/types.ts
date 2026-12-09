@@ -12,6 +12,7 @@ export const NormalizedIpoPayloadSchema = z.object({
   companyName: z.string().min(1),
   symbol: z.string().nullable().optional(),
   isin: z.string().nullable().optional(),
+  officialWebsite: z.string().nullable().optional(),
   listingGainPct: z.number().nullable().optional(),
   sharesOffered: z.number().int().nullable().optional(),
   sharesBid: z.number().int().nullable().optional(),

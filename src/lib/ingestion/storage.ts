@@ -135,6 +135,7 @@ export async function saveIngestionDataToNeon(
           symbol: rawItem.symbol,
           brandSlug: rawItem.slug,
           companyName: rawItem.companyName,
+          officialWebsite: rawItem.officialWebsite,
         });
         if (resolvedLogoUrl) {
           resolvedLogoSource = resolvedLogoUrl.includes('brandfetch') ? 'brandfetch'
