@@ -1,6 +1,15 @@
 const ISIN_PATTERN = /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/i;
 const logoCache = new Map<string, string | null>();
 
+function logoSearchTokens(value: string): string[] {
+  return value.toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/\b(limited|ltd|private|india|holdings|company|corporation|corporate|technologies|technology)\b/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .split(/\s+/)
+    .filter((token) => token.length >= 3);
+}
+
 async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 2500);
@@ -57,7 +66,14 @@ export async function getIpoLogoUrl({
         const response = await fetchWithTimeout(searchUrl, { headers: { Accept: 'application/json' } });
         if (!response.ok) continue;
         const results = await response.json() as Array<{ icon?: unknown; domain?: unknown; name?: unknown }>;
-        const match = Array.isArray(results) ? results.find((result) => typeof result.icon === 'string' || typeof result.domain === 'string') : undefined;
+        const wanted = logoSearchTokens(query);
+        const match = Array.isArray(results)
+          ? results.find((result) => {
+              const name = typeof result.name === 'string' ? logoSearchTokens(result.name) : [];
+              return wanted.length > 0 && wanted.every((token) => name.includes(token))
+                && (typeof result.icon === 'string' || typeof result.domain === 'string');
+            })
+          : undefined;
         if (typeof match?.icon === 'string' && match.icon.startsWith('https://')) {
           resolved = match.icon;
           break;

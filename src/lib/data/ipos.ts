@@ -227,6 +227,15 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
       if (canonicalIdByCompany.get(normalizeCompanyIdentity(item.companyName)) !== item.id) return [];
       const d = datesMap.get(item.id);
       const relatedIds = relatedIdsByCompany.get(normalizeCompanyIdentity(item.companyName)) ?? [item.id];
+      const relatedItems = relatedIds
+        .map((id) => allIpos.find((candidate) => candidate.id === id))
+        .filter((candidate): candidate is typeof item => Boolean(candidate));
+      const preferredLogo = relatedItems
+        .filter((candidate) => Boolean(candidate.logoUrl))
+        .sort((a, b) => {
+          const sourceScore = (source: string | null) => source === 'ipo_guru' || source === 'ipo_alerts' || source === 'provider' ? 2 : source === 'brandfetch' ? 1 : 0;
+          return sourceScore(b.logoSource) - sourceScore(a.logoSource);
+        })[0];
       const ipoGmpRows = relatedIds.flatMap((id) => gmpHistoryMap.get(id) || [])
         .sort((a, b) => b.sourceTimestamp.getTime() - a.sourceTimestamp.getTime());
       const s = relatedIds.map((id) => subsMap.get(id)).find(Boolean);
@@ -426,9 +435,9 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         listingExchange: item.listingExchange || undefined,
         registrar: item.registrar || undefined,
         registrarUrl: item.registrarUrl || undefined,
-        logoUrl: item.logoUrl || undefined,
-        logoSource: item.logoSource || undefined,
-        logoFetchedAt: item.logoFetchedAt ? item.logoFetchedAt.toISOString() : undefined,
+        logoUrl: preferredLogo?.logoUrl || item.logoUrl || undefined,
+        logoSource: preferredLogo?.logoSource || item.logoSource || undefined,
+        logoFetchedAt: preferredLogo?.logoFetchedAt?.toISOString() || item.logoFetchedAt?.toISOString() || undefined,
         description: item.description || undefined,
         aiDescription: research.text,
         aiResearchSources: research.sources,
@@ -717,6 +726,7 @@ export async function getRecentPastIpos(options?: {
 
     // Build IpoItem list
     const items: IpoItem[] = matchedRows.map(({ ipo: item, dates: d }) => {
+      const preferredLogo = item;
       const ipoGmpRows = gmpHistoryMap.get(item.id) || [];
       const s = subsMap.get(item.id);
       const l = listingMap.get(item.id);
@@ -779,9 +789,9 @@ export async function getRecentPastIpos(options?: {
         listingExchange: item.listingExchange || undefined,
         registrar: item.registrar || undefined,
         registrarUrl: item.registrarUrl || undefined,
-        logoUrl: item.logoUrl || undefined,
-        logoSource: item.logoSource || undefined,
-        logoFetchedAt: item.logoFetchedAt ? item.logoFetchedAt.toISOString() : undefined,
+        logoUrl: preferredLogo?.logoUrl || item.logoUrl || undefined,
+        logoSource: preferredLogo?.logoSource || item.logoSource || undefined,
+        logoFetchedAt: preferredLogo?.logoFetchedAt?.toISOString() || item.logoFetchedAt?.toISOString() || undefined,
         description: item.description || undefined,
         strengths: Array.isArray(item.strengths) ? (item.strengths as string[]) : undefined,
         risks: Array.isArray(item.risks) ? (item.risks as string[]) : undefined,
