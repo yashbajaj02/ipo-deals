@@ -57,6 +57,13 @@
       "when": 1790500600000,
       "tag": "0007_backfill_staging",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1790501200000,
+      "tag": "0008_logo_provenance",
+      "breakpoints": true
     }
   ]
 }
