@@ -16,7 +16,6 @@ import {
   NormalizedGmpPayload,
   NormalizedSubscriptionPayload,
 } from './types';
-import type { IpoSourceMetadata } from './canonical';
 
 export interface ExistingIpoRecord {
   companyName: string;
@@ -47,6 +46,11 @@ export interface ExistingIpoRecord {
   logoUrl: string | null;
   logoSource: string | null;
   logoFetchedAt: Date | null;
+  officialWebsite: string | null;
+  logoAttemptedAt: Date | null;
+  logoStatus: string | null;
+  lastPreListingRumor: string | null;
+  lastPreListingRumorAt: Date | null;
   description: string | null;
   strengths: unknown;
   risks: unknown;
@@ -163,6 +167,11 @@ export function mergeIpoRecord(
       : (existing?.logoUrl ?? null),
     logoSource: existing?.logoSource ?? null,
     logoFetchedAt: existing?.logoFetchedAt ?? null,
+    officialWebsite: incoming.officialWebsite?.trim() || existing?.officialWebsite || null,
+    logoAttemptedAt: existing?.logoAttemptedAt ?? null,
+    logoStatus: existing?.logoStatus ?? null,
+    lastPreListingRumor: existing?.lastPreListingRumor ?? null,
+    lastPreListingRumorAt: existing?.lastPreListingRumorAt ?? null,
     description: incoming.description && incoming.description.trim().length > 0
       ? incoming.description.trim()
       : (existing?.description ?? null),

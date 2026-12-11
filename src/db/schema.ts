@@ -11,8 +11,9 @@ import {
   jsonb,
   pgEnum,
   index,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 
 // Enums
 export const ipoStatusEnum = pgEnum('ipo_status', [
@@ -145,6 +146,11 @@ export const ipos = pgTable(
     logoUrl: text('logo_url'),
     logoSource: varchar('logo_source', { length: 50 }),
     logoFetchedAt: timestamp('logo_fetched_at', { withTimezone: true }),
+    officialWebsite: text('official_website'),
+    logoAttemptedAt: timestamp('logo_attempted_at', { withTimezone: true }),
+    logoStatus: varchar('logo_status', { length: 20 }),
+    lastPreListingRumor: numeric('last_pre_listing_rumor', { precision: 10, scale: 2 }),
+    lastPreListingRumorAt: timestamp('last_pre_listing_rumor_at', { withTimezone: true }),
     description: text('description'),
     strengths: jsonb('strengths'),
     risks: jsonb('risks'),
@@ -162,6 +168,8 @@ export const ipos = pgTable(
   },
   (table) => [
     index('idx_ipos_status_category').on(table.status, table.category),
+    uniqueIndex('uq_ipos_active_isin').on(sql`upper(${table.isin})`).where(sql`${table.isin} ~* '^[A-Z]{2}[A-Z0-9]{9}[0-9]$' AND ${table.isArchived} = false`),
+    uniqueIndex('uq_ipos_active_symbol').on(sql`upper(btrim(${table.symbol}))`).where(sql`${table.symbol} IS NOT NULL AND btrim(${table.symbol}) <> '' AND upper(btrim(${table.symbol})) NOT IN ('UNKNOWN', 'TBD', 'N/A', 'NA') AND ${table.isArchived} = false`),
   ]
 );
 
@@ -193,12 +201,12 @@ export const ipoDates = pgTable('ipo_dates', {
   updatedAt: timestamp('updated_at', { withTimezone: true })
     .defaultNow()
     .notNull(),
-});
+}, (table) => [uniqueIndex('uq_ipo_dates_ipo_id').on(table.ipoId)]);
 
 // Data Sources Table
 export const dataSources = pgTable('data_sources', {
   id: uuid('id').defaultRandom().primaryKey(),
-  providerName: varchar('provider_name', { length: 100 }).notNull().unique(), // 'upstox', 'ipo_guru', 'ipo_alerts'
+  providerName: varchar('provider_name', { length: 100 }).notNull().unique(),
   isActive: boolean('is_active').default(true).notNull(),
   priorityRank: integer('priority_rank').default(1).notNull(), // lower = higher priority
   createdAt: timestamp('created_at', { withTimezone: true })
@@ -233,7 +241,7 @@ export const ipoGmpHistory = pgTable(
     ),
   },
   (table) => [
-    index('idx_gmp_ipo_timestamp').on(table.ipoId, table.sourceTimestamp),
+    uniqueIndex('uq_ipo_gmp_history_ipo_id').on(table.ipoId),
   ]
 );
 
@@ -264,7 +272,7 @@ export const ipoSubscriptionHistory = pgTable(
       .notNull(),
   },
   (table) => [
-    index('idx_sub_ipo_timestamp').on(table.ipoId, table.snapshotTimestamp),
+    uniqueIndex('uq_ipo_subscription_history_ipo_id').on(table.ipoId),
   ]
 );
 
@@ -289,6 +297,19 @@ export const ipoListingResults = pgTable('ipo_listing_results', {
   createdAt: timestamp('created_at', { withTimezone: true })
     .defaultNow()
     .notNull(),
+});
+
+// One live market quote per IPO. The row is replaced on every successful CMP sync.
+export const ipoMarketQuotes = pgTable('ipo_market_quotes', {
+  ipoId: uuid('ipo_id').primaryKey().references(() => ipos.id, { onDelete: 'cascade' }),
+  source: varchar('source', { length: 100 }),
+  ltp: numeric('ltp', { precision: 10, scale: 2 }).notNull(),
+  change: numeric('change', { precision: 10, scale: 2 }),
+  changePercent: numeric('change_percent', { precision: 8, scale: 2 }),
+  previousClose: numeric('previous_close', { precision: 10, scale: 2 }),
+  volume: numeric('volume', { precision: 20, scale: 0 }),
+  lastUpdated: timestamp('last_updated', { withTimezone: true }).notNull(),
+  fetchedAt: timestamp('fetched_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
 
@@ -346,6 +367,10 @@ export const iposRelations = relations(ipos, ({ one, many }) => ({
   listingResult: one(ipoListingResults, {
     fields: [ipos.id],
     references: [ipoListingResults.ipoId],
+  }),
+  marketQuote: one(ipoMarketQuotes, {
+    fields: [ipos.id],
+    references: [ipoMarketQuotes.ipoId],
   }),
   actionScore: one(ipoActionScores, {
     fields: [ipos.id],

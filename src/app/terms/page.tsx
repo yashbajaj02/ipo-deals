@@ -1,6 +1,6 @@
 import React from 'react';
 import Link from 'next/link';
-import { ArrowLeft, Shield, TrendingUp, AlertTriangle, FileText, CheckCircle2 } from 'lucide-react';
+import { ArrowLeft, Shield, TrendingUp, AlertTriangle, FileText } from 'lucide-react';
 
 export const metadata = {
   title: 'Terms of Use | IPO Deals',
@@ -68,7 +68,7 @@ export default function TermsPage() {
                 2. Information Accuracy & Third-Party Data
               </h2>
               <p>
-                The Platform aggregates IPO information, market indicators, Grey Market Premium (GMP) estimates, subscription rates, financial metrics, and listing prices from publicly available sources and third-party data providers. While we strive to maintain current and accurate data:
+                The Platform aggregates IPO information, unofficial rumor premium estimates, subscription rates, financial metrics, and listing prices from publicly available sources and third-party data providers. While we strive to maintain current and accurate data:
               </p>
               <ul className="list-disc pl-5 space-y-1 text-slate-600 dark:text-slate-300">
                 <li>Data feeds may experience transmission delays, temporary interruptions, or inaccuracies.</li>
@@ -79,12 +79,12 @@ export default function TermsPage() {
 
             <section className="space-y-2">
               <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                Grey Market Premium (GMP) and Listing Estimates
+                Unofficial Rumor Premium and Listing Estimates
               </h2>
               <p>
-                IPO Deals uses third-party GMP quotes from IPO Guru and, where available, IPO Alerts as inputs to our analysis.
-                GMP reflects unofficial grey market sentiment and can change between updates.
-                When we calculate an estimated listing price, we add the quoted GMP to the upper
+                IPO Deals uses third-party unofficial rumor premium quotes from IPO Guru and, where available, IPO Alerts as inputs to our analysis.
+                Rumor quotes are unofficial sentiment indicators and can change between updates.
+                When we calculate an estimated listing price, we add the quoted rumor premium to the upper
                 end of the IPO price band. The actual exchange listing price may differ, and these
                 estimates are provided for informational purposes only.
               </p>

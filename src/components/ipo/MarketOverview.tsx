@@ -14,8 +14,8 @@ export function MarketOverview({ ipos }: MarketOverviewProps) {
   const mainboardCount = ipos.filter((i) => i.category === 'MAINBOARD').length;
   const smeCount = ipos.filter((i) => i.category === 'SME').length;
 
-  // Average GMP percentage across open/upcoming issues
-  const gmpItems = ipos.filter((i) => (i.gmp?.amount ?? 0) > 0);
+  // Average reported rumor percentage across open/upcoming issues
+  const gmpItems = ipos.filter((i) => !i.gmp?.isStale && (i.gmp?.amount ?? 0) > 0);
   const avgGmp =
     gmpItems.length > 0
       ? gmpItems.reduce((acc, curr) => acc + (curr.gmp?.percentage ?? 0), 0) / gmpItems.length
@@ -69,11 +69,11 @@ export function MarketOverview({ ipos }: MarketOverviewProps) {
         </div>
       </Card>
 
-      {/* Metric 3: Average GMP */}
+      {/* Metric 3: Average rumor premium */}
       <Card className="flex flex-col justify-between hover:border-[#f59e0b]/30 transition-all">
         <div className="flex items-center justify-between text-xs text-[#859588]">
           <span className="uppercase tracking-wider font-semibold text-[11px]">
-            Average GMP Gain
+            Average Rumor Premium
           </span>
           <span className="p-1.5 rounded bg-[#f59e0b]/10 text-[#f59e0b]">
             <TrendingUp className="w-4 h-4" />

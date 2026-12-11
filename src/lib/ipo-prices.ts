@@ -22,11 +22,11 @@ export function formatPriceReturn(price?: number, issuePrice?: number) {
 
 export function lastPreListingGmp(ipo: IpoItem) {
   const finalAmount = ipo.listing?.finalGmp;
-  const amount = finalAmount ?? ipo.gmp?.amount;
-  const issuePrice = ipo.listing?.issuePrice ?? ipo.issuePrice;
+  const amount = finalAmount ?? ipo.lastPreListingRumor ?? ipo.gmp?.amount;
+  const issuePrice = ipo.listing?.issuePrice ?? ipo.issuePrice ?? ipo.priceBandMax;
   const percentage = finalAmount != null && issuePrice && issuePrice > 0
     ? finalAmount / issuePrice * 100
-    : finalAmount == null || finalAmount === ipo.gmp?.amount ? ipo.gmp?.percentage : undefined;
+    : amount === ipo.gmp?.amount ? ipo.gmp?.percentage : issuePrice && issuePrice > 0 && amount != null ? amount / issuePrice * 100 : undefined;
   return { amount, percentage };
 }
 

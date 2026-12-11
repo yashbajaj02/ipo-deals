@@ -4,7 +4,7 @@ export interface ScheduledEvent {
   scheduledTime: number;
 }
 
-export type ScheduledMode = 'full' | 'static' | 'dynamic' | 'cleanup' | 'research' | 'gmp' | 'subscription' | 'cmp' | 'lifecycle';
+export type ScheduledMode = 'full' | 'static' | 'dynamic' | 'cleanup' | 'research' | 'gmp' | 'subscription' | 'cmp' | 'listing' | 'lifecycle' | 'noop';
 
 export interface ScheduledEvaluation {
   mode: ScheduledMode;
@@ -16,12 +16,8 @@ export interface ScheduledEvaluation {
 /**
  * Maps a Cloudflare Scheduled Event to an ingestion mode.
  *
- * Rules:
- * - At 02:00 UTC window (01:55 - 02:20 UTC) -> 'full' ingestion mode
- * - At 14:00 UTC window (13:55 - 14:20 UTC) -> 'full' ingestion mode
- * - Every other 30-minute execution -> 'dynamic' ingestion mode
- * - 04:00, 08:00, 12:00 and 16:00 UTC -> 'gmp' snapshot mode
- * - Legacy cron pattern overrides and cleanup are preserved
+ * Explicit cron schedules map to catalog, research, rumor, subscription, CMP,
+ * lifecycle, or cleanup modes. Unknown schedules retain the dynamic fallback.
  */
 export function determineScheduledMode(event: ScheduledEvent): ScheduledEvaluation {
   const cron = event.cron;
@@ -39,18 +35,36 @@ export function determineScheduledMode(event: ScheduledEvent): ScheduledEvaluati
 
   if (cron === 'test' || cron === 'cleanup') {
     mode = 'cleanup';
-  } else if (cron === '15 1 * * *') {
+  } else if (
+    cron === '15,25,35,45,55 1 * * *' ||
+    cron === '5,15,25,35,45,55 2-13 * * *' ||
+    cron === '15,25,35,45,55 1-13 * * *' || // Previous schedule during rollout.
+    cron === '15 1 * * *'
+  ) {
     mode = 'research';
-  } else if (['0 4 * * *', '0 8 * * *', '0 12 * * *', '0 16 * * *'].includes(cron)) {
+  } else if (cron === '5,15,25,35,45,55 1-13 * * *') {
+    // One shared cron keeps the complete research cadence within Cloudflare's
+    // five-trigger free-plan account limit. 01:05 UTC is an intentional no-op;
+    // actual research starts at 01:15 UTC (06:45 IST).
+    mode = utcHours === 1 && utcMinutes === 5 ? 'noop' : 'research';
+  } else if (cron === '30 0,2,4,6,8,10,12,14,16,18 * * *') {
     mode = 'gmp';
   } else if (cron === '30 4,6,8,10,12 * * *') {
     mode = 'subscription';
+  } else if (cron === '0,30,45 4,6,8,10,12 * * 1-5') {
+    // Combine subscription, CMP and listing work in one Worker cron expression.
+    // Unused minute/hour combinations are explicit no-ops and make no API calls.
+    if (utcMinutes === 30) mode = 'subscription';
+    else if (utcMinutes === 45 && utcHours === 4) mode = 'listing';
+    else if (utcMinutes === 0 && [4, 6, 8, 10].includes(utcHours)) mode = 'cmp';
+    else mode = 'noop';
+  } else if (cron === '0 4,6,8,10 * * 1-5') {
+    mode = 'cmp';
+  } else if (cron === '45 4 * * 1-5') {
+    mode = 'listing';
   } else if (cron === '35 18 * * *') {
     mode = 'lifecycle';
-  } else if (cron === '15 10 * * 1-5') {
-    mode = 'cmp';
   } else if (
-    cron === '0 1 * * *' ||
     cron === '0 2 * * *' ||
     cron === '0 14 * * *' ||
     cron === '0 2,14 * * *' ||
@@ -58,6 +72,8 @@ export function determineScheduledMode(event: ScheduledEvent): ScheduledEvaluati
     cron === 'static'
   ) {
     mode = 'full';
+  } else if (cron === '0 1 * * *') {
+    mode = 'static';
   } else {
     // Total minutes since UTC midnight: [0, 1439]
     const totalMinutes = utcHours * 60 + utcMinutes;

@@ -96,18 +96,25 @@ export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps
     return '—';
   };
 
-  // GMP
-  const hasGmp = ipo.gmp != null && ipo.gmp.amount != null;
+  // Current unofficial rumor quote
+  const hasGmp = ipo.gmp != null && ipo.gmp.amount != null && !ipo.gmp.isStale;
+  const hasStaleGmp = ipo.gmp != null && ipo.gmp.amount != null && ipo.gmp.isStale;
   const gmpAmount = hasGmp ? ipo.gmp!.amount : null;
   const gmpPercent = hasGmp && ipo.gmp!.percentage != null ? ipo.gmp!.percentage : null;
   const formatGmp = () => {
+    if (hasStaleGmp) {
+      const updated = ipo.gmp?.sourceTimestamp
+        ? new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short' }).format(new Date(ipo.gmp.sourceTimestamp))
+        : 'older quote';
+      return `Stale · ${updated}`;
+    }
     if (gmpAmount == null) return '—';
     const sign = gmpPercent != null && gmpPercent > 0 ? '+' : '';
     const pctStr = gmpPercent != null ? ` (${sign}${gmpPercent.toFixed(1)}%)` : '';
     return `₹${gmpAmount}${pctStr}`;
   };
 
-  // Final / Last Recorded Real GMP
+  // Final / last recorded pre-listing rumor quote
   const lastGmp = lastPreListingGmp(ipo);
   const formatLastGmp = () => {
     if (lastGmp.amount == null) return '—';
@@ -355,7 +362,7 @@ export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps
             </div>
             <div className="min-w-0">
               <span className="text-[11px] font-semibold ipo-muted block truncate">
-                Last pre-listing GMP
+                Last pre-listing rumor
               </span>
               <strong
                 className={cn(
@@ -394,12 +401,14 @@ export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps
             </div>
             <div className="min-w-0">
               <span className="text-[11px] font-semibold ipo-muted block truncate">
-                {ipo.feedStage === 'PAST' ? 'Latest pre-listing GMP' : 'GMP'}
+                {ipo.feedStage === 'PAST' ? 'Latest pre-listing rumor' : 'Rumors'}
               </span>
               <strong
                 className={cn(
                   'text-sm font-semibold font-numeric block mt-0.5 truncate',
-                  gmpPercent != null && gmpPercent > 0
+                  hasStaleGmp
+                    ? 'text-slate-500 dark:text-slate-400'
+                    : gmpPercent != null && gmpPercent > 0
                     ? 'text-emerald-600 dark:text-emerald-400'
                     : gmpPercent != null && gmpPercent < 0
                     ? 'text-rose-600 dark:text-rose-400'

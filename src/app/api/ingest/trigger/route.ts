@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { fallbackService } from '@/lib/ingestion/fallback-service';
 import { usageTracker } from '@/lib/ingestion/usage-tracker';
 import { refreshCompanyResearch } from '@/lib/services/company-research';
+import { refreshNextIpoLogo } from '@/lib/ingestion/logo';
 import { cleanupExpiredIpoData } from '@/lib/data/retention';
 import { refreshIpoLifecycle } from '@/lib/data/lifecycle';
 
@@ -77,7 +78,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let bodyOptions: { mode?: 'full' | 'static' | 'dynamic' | 'cleanup' | 'gmp' | 'subscription' | 'cmp' | 'lifecycle' | 'research'; resetQuotaBeforeRun?: boolean; useReservedQuota?: boolean; source?: string; slug?: string } = {};
+  let bodyOptions: { mode?: 'full' | 'static' | 'dynamic' | 'cleanup' | 'gmp' | 'subscription' | 'cmp' | 'listing' | 'lifecycle' | 'research'; resetQuotaBeforeRun?: boolean; useReservedQuota?: boolean; source?: string; slug?: string } = {};
   try {
     const json = await req.json();
     bodyOptions = json || {};
@@ -93,7 +94,11 @@ export async function POST(req: NextRequest) {
     await usageTracker.syncWithDatabase();
     try {
       const result = await refreshCompanyResearch({ slug: bodyOptions.slug });
-      return NextResponse.json({ mode: 'research', result }, { status: result.error ? 502 : 200 });
+      const logo = await refreshNextIpoLogo().catch((error) => ({
+        status: 'error',
+        reason: error instanceof Error ? error.message : 'logo_worker_failed',
+      }));
+      return NextResponse.json({ mode: 'research', result, logo }, { status: result.error ? 502 : 200 });
     } catch (error) {
       console.warn('[Ingestion] Company research failed:', error);
       return NextResponse.json({ mode: 'research', error: 'Company research failed' }, { status: 500 });

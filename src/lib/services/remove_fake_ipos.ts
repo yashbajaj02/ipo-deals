@@ -1,7 +1,7 @@
 import './load-env';
 import { db } from '@/db';
 import { ipos, ipoDates, ipoGmpHistory, ipoSubscriptionHistory, ipoListingResults, ipoActionScores } from '@/db/schema';
-import { inArray, eq } from 'drizzle-orm';
+import { inArray } from 'drizzle-orm';
 
 async function removeFakeIpos() {
   console.log('=== REMOVING CONFIRMED SYNTHETIC/TEST RECORDS FROM NEON DB ===');

@@ -52,6 +52,8 @@ export interface IpoListingData {
 export interface IpoMarketQuote {
   source?: string;
   ltp?: number;
+  /** Exact listing/opening price, only when the source explicitly returns it. */
+  listingPrice?: number;
   change?: number;
   changePercent?: number;
   previousClose?: number;
@@ -90,6 +92,9 @@ export interface IpoItem {
   logoUrl?: string;
   logoSource?: string;
   logoFetchedAt?: string;
+  logoStatus?: 'verified' | 'not_found' | 'error';
+  lastPreListingRumor?: number;
+  lastPreListingRumorAt?: string;
   description?: string;
   aiDescription?: string;
   aiResearchSources?: Array<{ title: string; url: string }>;
@@ -107,6 +112,9 @@ export interface IpoItem {
     trend?: 'up' | 'down' | 'flat';
     source?: string;
     sourceTimestamp?: string;
+    /** True when the quote is historical and must not be presented as live GMP. */
+    isStale?: boolean;
+    staleReason?: string;
     history?: IpoGmpPoint[];
   };
   subscription?: IpoSubscriptionData;

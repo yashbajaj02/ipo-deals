@@ -18,19 +18,13 @@ export interface WorkerEnv {
   DATABASE_URL?: string;
   IPO_ALERTS_KEY?: string;
   IPO_GMP_247?: string;
+  INDIAN_API_KEY?: string;
+  INDIAN_API_BASE_URL?: string;
   IPOGMP247_API_URL?: string;
-  FINHUB_API_KEY?: string;
   IPO_GURU_KEY?: string;
-  UPSTOX_ANALYTICS_TOKEN?: string;
-  UPSTOX_API_KEY?: string;
-  UPSTOX_API_SECRET?: string;
-  UPSTOX_REDIRECT_URI?: string;
-  UPSTOX_ACCESS_TOKEN?: string;
-  UPSTOX_ADMIN_SECRET?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GEMINI_API_KEY?: string;
   GROQ_API_KEY?: string;
-  GROQ_API_KEY_FALLBACK?: string;
   PAN_ENCRYPTION_KEY?: string;
   [key: string]: unknown;
 }
@@ -38,7 +32,8 @@ export interface WorkerEnv {
 /**
  * Handle Cloudflare Scheduled (Cron) Events.
  *
- * Market data refreshes every three hours, with a separate daily company research run.
+ * IPO catalog refreshes daily; GMP, subscription, CMP, lifecycle, and company research
+ * use their own scheduled modes.
  * Legacy and test cron events are mapped in schedule.ts.
  *
  * Dispatches an in-process request directly to the Next.js internal /api/ingest/trigger route,
@@ -54,6 +49,10 @@ export async function handleScheduledEvent(
   const cron = event.cron;
 
   console.log(`[Worker Scheduled] Received cron trigger "${cron}" scheduled for ${utcTimeFormatted}, mapped execution mode to: "${mode}"`);
+
+  if (mode === 'noop') {
+    return new Response(null, { status: 204 });
+  }
 
   const cronSecret = env.CRON_SECRET || (typeof process !== 'undefined' ? process.env?.CRON_SECRET : '') || '';
 

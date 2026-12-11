@@ -225,7 +225,7 @@ export default function IpoDetailPage({ params }: PageProps) {
                   : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
               )}
             >
-              {tab}
+                {tab === 'gmp' ? 'Rumors' : tab}
               {activeTab === tab && (
                 <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-blue-600 dark:bg-blue-400 rounded-full" />
               )}
@@ -377,7 +377,7 @@ export default function IpoDetailPage({ params }: PageProps) {
                 About {currentIpo.companyName}
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                {currentIpo.aiDescription || 'Unavailable — source-verified company research is not available for this IPO yet. The scheduled research job will retry.'}
+                {currentIpo.aiDescription || 'Unavailable — source-verified company research is not available for this IPO yet.'}
                 {isAboutExpanded && (
                   <span className="block mt-2">
                     Category classification: {currentIpo.category} | Market Status: {currentIpo.status}
@@ -416,12 +416,23 @@ export default function IpoDetailPage({ params }: PageProps) {
               <div className="bg-white dark:bg-[#161f30] p-4 rounded-2xl border border-slate-200/90 dark:border-white/[0.08] shadow-xs space-y-3">
                 <h3 className="font-bold text-sm text-slate-900 dark:text-white flex items-center gap-1.5">
                   <TrendingUp className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                  <span>Grey Market Premium (GMP)</span>
+                  <span>IPO Rumors</span>
                 </h3>
+
+                {currentIpo.gmp.isStale && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                    This is a historical rumor quote, not a live update. {currentIpo.gmp.staleReason || 'The quote is stale'}.
+                    {currentIpo.gmp.sourceTimestamp && (
+                      <span className="ml-1 font-semibold">
+                        Last updated {formatDisplayDate(currentIpo.gmp.sourceTimestamp, true)}.
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-3 text-xs">
                   <div className="p-3 bg-slate-50 dark:bg-[#121826] rounded-xl">
-                    <span className="text-[10px] text-slate-400 block font-medium">GMP Amount</span>
+                    <span className="text-[10px] text-slate-400 block font-medium">Rumor premium</span>
                     <span
                       className={cn(
                         'text-xl font-black font-numeric block mt-0.5',
@@ -433,7 +444,7 @@ export default function IpoDetailPage({ params }: PageProps) {
                   </div>
 
                   <div className="p-3 bg-slate-50 dark:bg-[#121826] rounded-xl">
-                    <span className="text-[10px] text-slate-400 block font-medium">GMP Gain %</span>
+                    <span className="text-[10px] text-slate-400 block font-medium">Rumor premium %</span>
                     <span
                       className={cn(
                         'text-xl font-black font-numeric block mt-0.5',
@@ -460,7 +471,7 @@ export default function IpoDetailPage({ params }: PageProps) {
                 {currentIpo.gmp.history && currentIpo.gmp.history.length > 0 && (
                   <div className="pt-2 border-t border-slate-100 dark:border-white/[0.08] space-y-2">
                     <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider block">
-                      GMP History Timeline
+                      Rumor quote timeline
                     </span>
                     <div className="space-y-1.5">
                       {currentIpo.gmp.history.map((pt, idx) => (
@@ -512,7 +523,7 @@ export default function IpoDetailPage({ params }: PageProps) {
               <div className="bg-white dark:bg-[#161f30] p-8 rounded-2xl border border-slate-200/90 dark:border-white/[0.08] shadow-xs text-center space-y-2">
                 <TrendingUp className="w-8 h-8 text-slate-400 mx-auto stroke-[1.5]" />
                 <h4 className="font-bold text-sm text-slate-900 dark:text-white">
-                  No GMP Quotes Available
+                  No rumor quotes available
                 </h4>
                 <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
                   Grey market trading activity has not yet reported verified quotes for {currentIpo.companyName}.
@@ -524,7 +535,7 @@ export default function IpoDetailPage({ params }: PageProps) {
             <div className="rounded-2xl border border-blue-500/30 bg-blue-50 dark:bg-blue-950/30 p-3.5 flex items-start gap-2.5 text-xs text-blue-900 dark:text-blue-300">
               <Info className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400 mt-0.5" />
               <div className="leading-relaxed text-[11px]">
-                GMP reflects unofficial grey market sentiment. We use these quotes in our listing-price
+                Rumor quotes reflect unofficial market sentiment. We use these values in our listing-price
                 analysis, and the actual exchange listing price may differ. See our{' '}
                 <Link href="/terms" className="font-semibold underline">Terms and Conditions</Link>.
               </div>
@@ -710,13 +721,13 @@ export default function IpoDetailPage({ params }: PageProps) {
 
                 <div className="grid grid-cols-2 gap-2 text-xs font-numeric">
                   <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                    <span className="text-[10px] text-slate-400 block">Final GMP Before Listing</span>
+                    <span className="text-[10px] text-slate-400 block">Final rumor premium before listing</span>
                     <strong className="text-slate-900 dark:text-white">
                       {lastPreListingGmp(currentIpo).amount != null ? `₹${lastPreListingGmp(currentIpo).amount}` : '—'}
                     </strong>
                   </div>
                   <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                    <span className="text-[10px] text-slate-400 block">GMP vs Actual Variance</span>
+                    <span className="text-[10px] text-slate-400 block">Rumor vs actual variance</span>
                     <strong className="text-slate-900 dark:text-white">
                       {currentIpo.listing?.gmpVariance != null ? `₹${currentIpo.listing.gmpVariance}` : '—'}
                     </strong>

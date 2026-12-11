@@ -11,12 +11,12 @@ export function Footer() {
             <ShieldAlert className="w-4 h-4 text-[#f59e0b] shrink-0 mt-0.5" />
             <div>
               <p className="font-semibold text-[#dfe2ee]">
-                Grey Market Premium (GMP) Disclaimer
+                IPO Rumor Quote Disclaimer
               </p>
               <p className="mt-1 text-[11px] leading-relaxed text-[#859588]">
-                Grey Market Premium (GMP) values are strictly non-official,
+                IPO rumor premium values are strictly non-official,
                 unregulated market sentiment indicators sourced from trading
-                desks. GMP does not guarantee actual listing price outcomes.
+                desks. Rumor quotes do not guarantee actual listing price outcomes.
               </p>
             </div>
           </div>

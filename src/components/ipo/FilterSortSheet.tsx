@@ -95,7 +95,7 @@ export function FilterSortSheet({
         <div className="space-y-3 pt-1 border-t border-slate-100 dark:border-white/[0.06]">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-slate-800 dark:text-slate-200">
-              Show only with GMP &gt; 5%
+              Show only with rumors &gt; 5%
             </span>
             <button
               type="button"

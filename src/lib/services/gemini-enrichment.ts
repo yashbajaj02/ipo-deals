@@ -2,22 +2,17 @@ import crypto from 'crypto';
 import { db, isDatabaseConfigured } from '@/db';
 import { ipos } from '@/db/schema';
 import { eq } from 'drizzle-orm';
-import { isUsableResearchText, issueResearchFields, readIssueResearch, readResearchSummary, type ResearchSource } from '@/lib/data/research-summary';
+import { issueResearchFields, readIssueResearch, readResearchSummary, type ResearchSource } from '@/lib/data/research-summary';
 import { usageTracker } from '@/lib/ingestion/usage-tracker';
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
-const RESEARCH_PIPELINE_VERSION = `gemini>${GROQ_MODEL}>v2`;
-const groqKeyCooldownUntil: number[] = [];
-const groqKeyNextRequestAt: number[] = [];
-let geminiNextRequestAt = 0;
+const RESEARCH_PIPELINE_VERSION = `gemini>${GROQ_MODEL}>v3`;
+let groqKeyCooldownUntil = 0;
 
-function getProviderRetryDelayMs(retryAfterHeader: string | null, message: string): number {
-  const headerSeconds = Number(retryAfterHeader);
-  if (Number.isFinite(headerSeconds) && headerSeconds > 0) return headerSeconds * 1000;
-  const match = message.match(/try again in\s+(?:(\d+)m)?\s*([\d.]+)s/i);
-  if (match) return (Number(match[1] || 0) * 60 + Number(match[2])) * 1000;
-  return 60_000;
+function nextIstanbulQuotaReset(): Date {
+  const [year, month, day] = usageTracker.getTodayDateStr().split('-').map(Number);
+  return new Date(Date.UTC(year, month - 1, day + 1, -5, -30));
 }
 
 export interface EnrichmentContext {
@@ -184,10 +179,14 @@ export function computeSourceHash(ctx: EnrichmentContext): string {
       faceValue: ctx.faceValue, freshIssueCrores: ctx.freshIssueCrores, ofsCrores: ctx.ofsCrores,
       listingExchange: ctx.listingExchange, registrar: ctx.registrar,
     }),
-    'company-and-particulars-v1',
+    'company-and-particulars-v2',
   ].join('|');
 
   return crypto.createHash('sha256').update(payload).digest('hex');
+}
+
+function getISTDay(date: Date): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
 }
 
 /**
@@ -249,15 +248,14 @@ async function requestGroqFallback(
     ? `${sourceContext.slice(0, 2_000)}\n[Middle context shortened.]\n${sourceContext.slice(-2_000)}`
     : sourceContext;
   const companyName = boundedContext.match(/^Company name:\s*(.+)$/im)?.[1]?.trim() || boundedContext.split('\n')[0];
-  const keys = [process.env.GROQ_API_KEY, process.env.GROQ_API_KEY_FALLBACK].filter((key): key is string => Boolean(key));
+  const keys = [process.env.GROQ_API_KEY].filter((key): key is string => Boolean(key));
   let lastError = 'Groq returned no research';
-  const short429Retries = new Set<number>();
   const collected: { text?: string; issue: Record<string, { value: string; approximate: boolean }>; sources: ResearchSource[]; rhpUrl?: string; drhpUrl?: string; keyIndex: number } = {
     issue: {}, sources: [], keyIndex: 0,
   };
   for (let index = 0; index < keys.length; index++) {
     const key = keys[index];
-    const cooldownUntil = Math.max(groqKeyCooldownUntil[index] ?? 0, groqKeyNextRequestAt[index] ?? 0);
+    const cooldownUntil = groqKeyCooldownUntil;
     if (cooldownUntil > Date.now()) {
       const delayMs = cooldownUntil - Date.now();
       if (delayMs <= 15_000) await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -272,8 +270,11 @@ async function requestGroqFallback(
     }
     try {
       console.info('[IPO Research] Sending Groq request:', JSON.stringify({ keyIndex: index + 1, model: GROQ_MODEL, contextCharacters: boundedContext.length, missingCount: missing.length }));
-      await usageTracker.recordRequest('groq', { details: { model: GROQ_MODEL, keyIndex: index + 1 } });
-      groqKeyNextRequestAt[index] = Date.now() + 7_500;
+      const reserved = await usageTracker.reserveRequest('groq', { details: { endpoint: 'chat/completions', model: GROQ_MODEL, keyIndex: 1 } });
+      if (!reserved) {
+        lastError = 'Groq Neon quota or pacing gate is active';
+        break;
+      }
       const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
@@ -286,28 +287,17 @@ async function requestGroqFallback(
           tool_choice: 'required',
           tools: [{ type: 'browser_search' }],
           messages: [
-            { role: 'user', content: `Do one targeted web search for the official IPO RHP/DRHP of ${companyName}. Inspect at most one matching official offer document and one issuer profile, then stop; do not repeat searches. Return concise JSON only: {"text":"brief company overview","issue":{"field":{"value":"...","approximate":true}},"sources":[{"title":"...","url":"https://..."}],"rhpUrl":"...","drhpUrl":"..."}. Missing fields: ${missing.filter((field) => field !== 'text').join(', ')}. Cite exact URLs; use only source-supported facts and omit unknowns.` },
+            { role: 'user', content: `Do one targeted web search for the exact issuer ${companyName}. Inspect at most one official offer document and one official issuer profile, then stop; do not repeat searches. Use the supplied IPO name and available issue particulars only to identify the issuer. Return a concise 3–4 sentence company and sector overview in JSON only: {"text":"...","issue":{"field":{"value":"...","approximate":true}},"sources":[{"title":"...","url":"https://..."}],"rhpUrl":"...","drhpUrl":"..."}. Missing fields: ${missing.filter((field) => field !== 'text').join(', ')}. Include only exact URLs actually returned by browser search; do not invent sources or facts. Omit unknowns.` },
           ],
         }),
       });
       if (!response.ok) {
-        const providerBody = await response.text();
-        const providerMessage = providerBody.replace(/\s+/g, ' ').slice(0, 240);
-        lastError = `Groq HTTP ${response.status}${providerMessage ? `: ${providerMessage}` : ''}`;
-        console.warn(`[Groq Enrichment] Key ${index + 1} returned HTTP ${response.status}: ${providerMessage}`);
-        if (response.status === 429) {
-          const retryDelayMs = getProviderRetryDelayMs(response.headers.get('retry-after'), providerBody);
-          groqKeyCooldownUntil[index] = Date.now() + retryDelayMs;
-          lastError = `Groq key ${index + 1} rate limited`;
-          if (retryDelayMs <= 15_000 && !short429Retries.has(index)) {
-            short429Retries.add(index);
-            await new Promise((resolve) => setTimeout(resolve, Math.max(retryDelayMs, 7_500)));
-            groqKeyCooldownUntil[index] = 0;
-            index -= 1;
-            continue;
-          }
-        }
-        continue;
+        lastError = `Groq HTTP ${response.status}`;
+        console.warn(`[Groq Enrichment] Key ${index + 1} returned HTTP ${response.status}`);
+        const resetAt = nextIstanbulQuotaReset();
+        groqKeyCooldownUntil = resetAt.getTime();
+        await usageTracker.lockProvider('groq', resetAt, `Groq HTTP ${response.status}; retry deferred to next IST day.`);
+        break;
       }
       const payload = await response.json();
       const content = payload?.choices?.[0]?.message?.content;
@@ -318,7 +308,9 @@ async function requestGroqFallback(
       const candidate = {
         text: typeof parsed?.text === 'string' ? parsed.text.trim() : groqSummaryText(content),
         issue: readIssueResearch(parsed?.issue, true),
-        sources: [...new Map([...readModelSources(parsed?.sources), ...searchSources].map((source) => [source.url, source])).values()],
+        // Only accept URLs actually returned by the browser-search tool. A
+        // model-generated JSON URL alone is not evidence that it was visited.
+        sources: searchSources,
         rhpUrl: typeof parsed?.rhpUrl === 'string' ? parsed.rhpUrl : searchSources.find((source) => isOfficialOfferDocument(source) && /\bRHP\b|prospectus/i.test(`${source.title} ${source.url}`))?.url,
         drhpUrl: typeof parsed?.drhpUrl === 'string' ? parsed.drhpUrl : searchSources.find((source) => isOfficialOfferDocument(source) && /\bDRHP\b/i.test(`${source.title} ${source.url}`))?.url,
         model: GROQ_MODEL,
@@ -341,19 +333,22 @@ async function requestGroqFallback(
       if (candidate.text || Object.keys(candidate.issue ?? {}).length || candidate.sources.length) collected.keyIndex = index + 1;
       else lastError = 'Groq response contained no source-backed IPO details';
 
-      const complete = collected.sources.length > 0 && missing.every((field) => field === 'text'
-        ? Boolean(collected.text && collected.text.length >= 40 && collected.text.length <= 500)
-        : Boolean(collected.issue[field]));
-      if (complete) break;
+      // This fallback exists to fill a missing About summary. Static IPO
+      // particulars are supplied by IPO feeds; don't spend a second model
+      // call chasing every optional issue field after a sourced overview lands.
+      if (collected.sources.length > 0 && collected.text && collected.text.length >= 40 && collected.text.length <= 500) break;
     } catch (error) {
       lastError = `Groq key ${index + 1} request failed: ${error instanceof Error ? error.message : 'network or response error'}`;
       console.warn(`[Groq Enrichment] Key ${index + 1} request failed safely:`, lastError);
+      const resetAt = nextIstanbulQuotaReset();
+      groqKeyCooldownUntil = resetAt.getTime();
+      await usageTracker.lockProvider('groq', resetAt, 'Groq request failed; retry deferred to next IST day.');
+      break;
     }
   }
-  const activeKeys = keys.map((_, index) => index).filter((index) => (groqKeyCooldownUntil[index] ?? 0) > Date.now());
+  const activeKeys = keys.length && groqKeyCooldownUntil > Date.now() ? [0] : [];
   if (!collected.text && !Object.keys(collected.issue).length && !collected.sources.length && activeKeys.length === keys.length && keys.length) {
-    const earliestReset = Math.min(...activeKeys.map((index) => groqKeyCooldownUntil[index]));
-    await usageTracker.lockProvider('groq', new Date(earliestReset), 'Both Groq fallback keys are rate limited');
+    await usageTracker.lockProvider('groq', new Date(groqKeyCooldownUntil), 'Groq single key is rate limited');
   }
   const hasCollectedData = Boolean(collected.text || Object.keys(collected.issue).length || collected.sources.length);
   return hasCollectedData
@@ -362,7 +357,7 @@ async function requestGroqFallback(
 }
 
 /**
- * Server-only research chain: Gemini first, then Groq key 1 and key 2 to fill gaps.
+ * Server-only research chain: Gemini first, then the single Groq key to fill gaps.
  * Only source-backed Gemini results are treated as verified; Groq additions are marked approximate.
  */
 export async function generateGeminiAbout(
@@ -395,6 +390,7 @@ export async function generateGeminiAbout(
       .limit(1);
 
     previousResearch = readResearchSummary(existing?.aiDescription);
+    if (!previousResearch.sources?.length) previousResearch = { ...previousResearch, text: undefined };
     const hasOfficialOfferDocument = (previousResearch.sources ?? []).some(isOfficialOfferDocument);
     if (!hasOfficialOfferDocument && previousResearch.issue) {
       previousResearch = {
@@ -402,15 +398,12 @@ export async function generateGeminiAbout(
         issue: Object.fromEntries(Object.entries(previousResearch.issue).filter(([, field]) => !field.approximate)),
       };
     }
-    const requiredIssueComplete = issueResearchFields.every((field) => previousResearch.issue?.[field] || knownFields.includes(field));
-    if (!options?.forceRefresh && existing?.aiDescription && existing.aiSourceHash === sourceHash && existing.aiModelVersion === RESEARCH_PIPELINE_VERSION && previousResearch.text && requiredIssueComplete) {
-      return {
-        aiDescription: readResearchSummary(existing.aiDescription).text ?? null,
-        aiSourceHash: existing.aiSourceHash,
-        aiModelVersion: existing.aiModelVersion || RESEARCH_PIPELINE_VERSION,
-        aiGeneratedAt: existing.aiGeneratedAt || now,
-        status: 'CACHED',
-      };
+    const sameResearchInput = existing?.aiSourceHash === sourceHash && existing?.aiModelVersion === RESEARCH_PIPELINE_VERSION;
+    if (!options?.forceRefresh && sameResearchInput && previousResearch.text && previousResearch.sources?.length) {
+      return { aiDescription: previousResearch.text, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: existing?.aiGeneratedAt || now, status: 'CACHED' };
+    }
+    if (!options?.forceRefresh && sameResearchInput && existing?.aiGeneratedAt && getISTDay(existing.aiGeneratedAt) === getISTDay(now)) {
+      return { aiDescription: null, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: existing.aiGeneratedAt, status: 'FALLBACK_INSUFFICIENT', error: 'Research was already attempted for this IPO today; it will retry on the next daily run.' };
     }
   }
 
@@ -419,6 +412,7 @@ export async function generateGeminiAbout(
   // 5. Construct strict factual prompt
   const contextDetails = [
     `Company Name: ${ctx.companyName}`,
+    ctx.category ? `IPO board category (not a business sector): ${ctx.category}` : null,
     effectiveDescription ? `Business Context: ${effectiveDescription}` : null,
     ...[
       ctx.priceBandMin != null || ctx.priceBandMax != null ? `Price band: ${ctx.priceBandMin ?? '—'} to ${ctx.priceBandMax ?? '—'} INR` : null,
@@ -433,7 +427,7 @@ export async function generateGeminiAbout(
       ctx.registrar ? `Registrar: ${ctx.registrar}` : null,
     ].filter((value): value is string => Boolean(value)),
     filingUrl ? `Public company filing: ${filingUrl}. Read it using URL Context.` : null,
-    searchNeeded ? 'Use Google Search to find the exact company in an exchange filing, prospectus, or official company website. If identity or business activities cannot be verified, return INSUFFICIENT_CONTEXT.' : null,
+    searchNeeded ? 'Use one targeted Google Search to find the exact issuer and verify its sector and business from an official company website, exchange filing, or prospectus. If identity or business activities cannot be verified, return INSUFFICIENT_CONTEXT.' : null,
     hasStrengths ? `Strengths: ${(ctx.strengths as string[]).join(', ')}` : null,
     hasRisks ? `Risk Factors: ${(ctx.risks as string[]).join(', ')}` : null,
   ]
@@ -441,7 +435,7 @@ export async function generateGeminiAbout(
     .join('\n');
 
   const systemInstruction = `You are a factual business description assistant for an IPO information platform.
-Return plain JSON with keys "text" and "issue". "text" is a concise two- or three-sentence business profile or an empty string if there is insufficient evidence.
+Return plain JSON with keys "text" and "issue". "text" is a concise 3–4 sentence company profile that includes its sector and core business only when supported by retrieved sources, or an empty string if evidence is insufficient.
 "issue" is an object. Its allowed keys are ${issueResearchFields.join(', ')}. Each value is an object with a "value" string including the appropriate units.
 Fill an issue field only when evidence explicitly supports it for this IPO. Never substitute an anchor price or price-band cap for the final issue price.
 Use face value per share, lot size in shares, and offer amounts in rupees or INR crore as appropriate. State "Not applicable" for a fresh issue only if the prospectus says so. Omit fields without evidence.
@@ -452,7 +446,7 @@ CRITICAL GROUNDING RULES:
 - Do NOT infer nationality, geography, technology, scale, capabilities, customers, future plans, financial performance, or other unstated facts.
 - Do NOT turn IPO category classifications into company identity phrases like "Mainboard company" or "SME firm".
 - If a fact (such as "Indian", "automated", or "global") is not explicitly supported by the source details below, omit it.
-- Maximum 2 to 3 sentences.
+- Maximum 3 to 4 concise sentences.
 - Summarize ONLY the provided source material.
 - DO NOT invent, fabricate, or extrapolate any company facts, numbers, or events.
 - DO NOT make financial predictions, valuation claims, or investment recommendations (never say "apply", "avoid", "buy", or "invest").
@@ -465,11 +459,10 @@ CRITICAL GROUNDING RULES:
   let geminiIssue = {};
   let geminiText = '';
   let geminiSources: ResearchSource[] = [];
-  if (apiKey && usageTracker.hasQuota('gemini')) try {
-    const geminiDelay = geminiNextRequestAt - Date.now();
-    if (geminiDelay > 0) await new Promise((resolve) => setTimeout(resolve, geminiDelay));
-    await usageTracker.recordRequest('gemini', { details: { model: GEMINI_MODEL } });
-    geminiNextRequestAt = Date.now() + 4_500;
+  const geminiReserved = apiKey
+    ? await usageTracker.reserveRequest('gemini', { details: { endpoint: 'generateContent', model: GEMINI_MODEL } })
+    : false;
+  if (apiKey && geminiReserved) try {
     const response = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
       {
@@ -491,12 +484,9 @@ CRITICAL GROUNDING RULES:
     );
 
     if (!response.ok) {
-      const providerBody = await response.text();
       geminiError = `Gemini HTTP ${response.status}`;
-      if (response.status === 429) {
-        const resetAt = new Date(Date.now() + getProviderRetryDelayMs(response.headers.get('retry-after'), providerBody));
-        await usageTracker.lockProvider('gemini', resetAt, 'Gemini rate limit reached');
-      }
+      const resetAt = nextIstanbulQuotaReset();
+      await usageTracker.lockProvider('gemini', resetAt, `Gemini HTTP ${response.status}; retry deferred to next IST day.`);
     }
     else {
 
@@ -547,27 +537,35 @@ CRITICAL GROUNDING RULES:
     const errMsg = err instanceof Error ? err.message : String(err);
     console.warn('[Gemini Enrichment] Request failed safely:', errMsg);
     geminiError = errMsg;
+    await usageTracker.lockProvider('gemini', nextIstanbulQuotaReset(), 'Gemini request failed; retry deferred to next IST day.');
   }
+  else if (apiKey) geminiError = 'Gemini Neon quota or pacing gate is active';
 
   const mergedIssue = { ...previousResearch.issue, ...geminiIssue };
   const missing = issueResearchFields.filter((field) => !mergedIssue[field] && !knownFields.includes(field));
   const missingText = !geminiText && !previousResearch.text;
   let groqResult: Awaited<ReturnType<typeof requestGroqFallback>> = null;
-  if ((missing.length || missingText) && (process.env.GROQ_API_KEY || process.env.GROQ_API_KEY_FALLBACK)) {
+  if (missingText && process.env.GROQ_API_KEY) {
     const knownContext = [
       ctx.companyName ? `Company name: ${ctx.companyName}` : '',
-      ctx.category ? `IPO category: ${ctx.category}` : '',
+      ctx.category ? `IPO board category (not a business sector): ${ctx.category}` : '',
+      ctx.description ? `Known business context: ${ctx.description}` : '',
       ctx.priceBandMin != null || ctx.priceBandMax != null ? `Price band: ${ctx.priceBandMin ?? '—'}–${ctx.priceBandMax ?? '—'}` : '',
       ctx.lotSize != null ? `Lot size: ${ctx.lotSize}` : '',
       ctx.issueSizeCrores != null ? `Total issue size: ₹${ctx.issueSizeCrores} crore` : '',
+      ctx.faceValue != null ? `Face value: ₹${ctx.faceValue} per share` : '',
+      ctx.freshIssueCrores != null ? `Fresh issue: ₹${ctx.freshIssueCrores} crore` : '',
+      ctx.ofsCrores != null ? `Offer for Sale: ₹${ctx.ofsCrores} crore` : '',
+      ctx.listingExchange ? `Listing exchange: ${ctx.listingExchange}` : '',
+      ctx.registrar ? `Registrar: ${ctx.registrar}` : '',
       ctx.rhpUrl || ctx.drhpUrl ? `Known filing: ${ctx.rhpUrl || ctx.drhpUrl}` : '',
       previousResearch.text ? `Existing company overview: ${previousResearch.text.slice(0, 350)}` : '',
-      `Missing fields: ${[...missing, ...(missingText ? ['text'] : [])].join(', ')}`,
+      'Missing field: source-verified company overview',
     ].filter(Boolean);
     const fallbackContext = knownContext.join('\n');
-    groqResult = await requestGroqFallback([...missing, ...(missingText ? ['text'] : [])], fallbackContext);
+    groqResult = await requestGroqFallback(['text'], fallbackContext);
   }
-  const groqText = groqResult?.sources.length && isUsableResearchText(groqResult.text) && groqResult.text.length >= 40 && groqResult.text.length <= 500 ? groqResult.text : '';
+  const groqText = groqResult?.sources.length && validateGeminiOutput(groqResult.text || '', contextDetails, true) ? groqResult.text!.trim() : '';
   const finalText = geminiText || previousResearch.text || groqText;
   const acceptedGroqIssue = groqResult?.sources.some(isOfficialOfferDocument)
     ? Object.fromEntries(Object.entries(groqResult.issue ?? {}).filter(([field]) => missing.includes(field as typeof missing[number]))) as typeof mergedIssue
@@ -608,6 +606,11 @@ CRITICAL GROUNDING RULES:
   }
   if (finalText || Object.keys(finalIssue).length) {
     return { aiDescription: finalText ?? null, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: now, status: 'FALLBACK_INSUFFICIENT', error: geminiError };
+  }
+  if (isDatabaseConfigured()) {
+    // Persist the failed attempt timestamp so repeated manual/scheduled
+    // invocations cannot spend more provider calls on this IPO the same day.
+    await db.update(ipos).set({ aiSourceHash: sourceHash, aiGeneratedAt: now, aiModelVersion: RESEARCH_PIPELINE_VERSION.slice(0, 50) }).where(eq(ipos.id, ipoId));
   }
   return { aiDescription: null, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: now, status: 'FALLBACK_ERROR', error: groqResult?.error || geminiError || (apiKey ? 'No provider returned verifiable or useful details' : 'Gemini API key missing; Groq fallback returned no details') };
 }

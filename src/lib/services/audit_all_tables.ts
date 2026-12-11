@@ -1,7 +1,6 @@
 import './load-env';
 import { db } from '@/db';
-import { users, userPans, userSessions, dataSources, ingestionLogs, ipos } from '@/db/schema';
-import { sql } from 'drizzle-orm';
+import { users, userPans, userSessions, dataSources, ipos } from '@/db/schema';
 
 async function auditAllTables() {
   console.log('=== FULL NEON DATABASE AUDIT ===');

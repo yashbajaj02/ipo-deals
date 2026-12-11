@@ -14,7 +14,7 @@ import {
   ingestionLogs,
   ipoStagingRecords,
 } from '@/db/schema';
-import { eq, desc, and, or, isNotNull } from 'drizzle-orm';
+import { eq, and, or, sql } from 'drizzle-orm';
 import {
   NormalizedIpoPayload,
   NormalizedGmpPayload,
@@ -32,8 +32,69 @@ import {
   mergeGmpSnapshot,
   mergeListingResults,
 } from './merger';
-import { DOCUMENT_FIELDS, isCanonicalIpo, isOfficialDocumentPayload, stageFingerprint, type IpoSourceMetadata } from './canonical';
-import { getIpoLogoUrl } from './logo';
+import { DOCUMENT_FIELDS, isCanonicalIpo, isOfficialDocumentPayload, normalizeCompanyIdentity, stageFingerprint, type IpoSourceMetadata } from './canonical';
+
+const EMPTY_PROVIDER_VALUES = /^(?:-|–|—|unavailable|not available|n\/a|na|null|none|unknown)$/i;
+
+function cleanProviderText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.trim();
+  return !cleaned || EMPTY_PROVIDER_VALUES.test(cleaned) ? undefined : cleaned;
+}
+
+function cleanIncomingIpo(item: NormalizedIpoPayload): NormalizedIpoPayload {
+  const textFields = [
+    'symbol', 'isin', 'officialWebsite', 'drhpUrl', 'rhpUrl', 'listingExchange',
+    'registrar', 'registrarUrl', 'logoUrl', 'description',
+  ] as const;
+  const cleaned = { ...item, dates: { ...item.dates } };
+  for (const field of textFields) {
+    const value = cleanProviderText(item[field]);
+    (cleaned as unknown as Record<string, unknown>)[field] = value;
+  }
+  // Provider-supplied logo URLs are not assumed to be issuer-verified. The
+  // paced Brandfetch/Cloudinary worker handles logos separately.
+  cleaned.logoUrl = undefined;
+  for (const field of ['offerStartDate', 'offerEndDate', 'allotmentDate', 'unblockingDate', 'creditToDematDate', 'listingDate'] as const) {
+    cleaned.dates[field] = cleanProviderText(item.dates?.[field]);
+  }
+  return cleaned;
+}
+
+function cleanExistingIpo(row: typeof ipos.$inferSelect): typeof ipos.$inferSelect {
+  const cleaned = { ...row };
+  for (const field of [
+    'symbol', 'isin', 'officialWebsite', 'drhpUrl', 'rhpUrl', 'listingExchange',
+    'registrar', 'registrarUrl', 'logoUrl', 'logoSource', 'description',
+  ] as const) {
+    if (!cleanProviderText(cleaned[field])) (cleaned as unknown as Record<string, unknown>)[field] = null;
+  }
+  for (const field of ['priceBandMin', 'priceBandMax', 'issueSizeCrores', 'freshIssueCrores', 'ofsCrores', 'faceValue'] as const) {
+    const value = cleaned[field];
+    if (typeof value === 'string' && EMPTY_PROVIDER_VALUES.test(value.trim())) (cleaned as unknown as Record<string, unknown>)[field] = null;
+  }
+  return cleaned;
+}
+
+function cleanExistingDates(row: typeof ipoDates.$inferSelect): typeof ipoDates.$inferSelect {
+  const cleaned = { ...row };
+  for (const field of ['offerStartDate', 'offerEndDate', 'allotmentDate', 'unblockingDate', 'creditToDematDate', 'listingDate'] as const) {
+    const value = cleaned[field];
+    if (typeof value === 'string' && EMPTY_PROVIDER_VALUES.test(value.trim())) (cleaned as unknown as Record<string, unknown>)[field] = null;
+  }
+  return cleaned;
+}
+
+function matchesProviderIdentity(
+  provider: Pick<NormalizedGmpPayload | NormalizedSubscriptionPayload, 'companySlug' | 'companyName' | 'symbol' | 'isin'>,
+  ipo: Pick<NormalizedIpoPayload, 'slug' | 'companyName' | 'symbol' | 'isin'>
+): boolean {
+  if (provider.isin && ipo.isin && provider.isin.trim().toUpperCase() === ipo.isin.trim().toUpperCase()) return true;
+  if (provider.symbol && ipo.symbol && provider.symbol.trim().toUpperCase() === ipo.symbol.trim().toUpperCase()) return true;
+  if (provider.companySlug && ipo.slug && provider.companySlug.trim().toLowerCase() === ipo.slug.trim().toLowerCase()) return true;
+  const providerName = normalizeCompanyIdentity(provider.companyName);
+  return providerName.length >= 5 && providerName === normalizeCompanyIdentity(ipo.companyName);
+}
 
 export interface StorageIngestionPayload {
   providerId: string;
@@ -102,17 +163,37 @@ export async function saveIngestionDataToNeon(
     const marketQuotes = new Map<string, IpoMarketQuote>();
 
     // 2. Validate and upsert each IPO and its dates
-    for (const rawItem of ipoList) {
-      // Find existing DB record to prevent regressions and preserve existing valid fields
-      const [existingIpo] = await db
+    for (const providerItem of ipoList) {
+      const rawItem = cleanIncomingIpo(providerItem);
+      // Match in stable-key priority order. If ISIN and symbol point to
+      // different live records, quarantine the feed row rather than merging
+      // two issuers or letting an arbitrary LIMIT 1 choose the winner.
+      const identityClauses = [sql`${ipos.slug} = ${rawItem.slug}`];
+      if (rawItem.isin) identityClauses.push(sql`upper(btrim(${ipos.isin})) = ${rawItem.isin.trim().toUpperCase()}`);
+      if (rawItem.symbol) identityClauses.push(sql`upper(btrim(${ipos.symbol})) = ${rawItem.symbol.trim().toUpperCase()}`);
+      const identityCandidates = await db
         .select()
         .from(ipos)
-        .where(or(
-          eq(ipos.slug, rawItem.slug),
-          ...(rawItem.isin ? [and(isNotNull(ipos.isin), eq(ipos.isin, rawItem.isin))] : []),
-          ...(rawItem.symbol ? [and(isNotNull(ipos.symbol), eq(ipos.symbol, rawItem.symbol))] : []),
-        ))
-        .limit(1);
+        .where(and(eq(ipos.isArchived, false), or(...identityClauses)));
+      const isinMatches = rawItem.isin
+        ? identityCandidates.filter((row) => row.isin?.trim().toUpperCase() === rawItem.isin?.trim().toUpperCase())
+        : [];
+      const symbolMatches = rawItem.symbol
+        ? identityCandidates.filter((row) => row.symbol?.trim().toUpperCase() === rawItem.symbol?.trim().toUpperCase())
+        : [];
+      const slugMatches = identityCandidates.filter((row) => row.slug === rawItem.slug);
+      const stableMatches = [
+        ...isinMatches,
+        ...symbolMatches.filter((row) => !isinMatches.some((candidate) => candidate.id === row.id)),
+      ];
+      if (isinMatches.length > 1 || symbolMatches.length > 1 ||
+          (isinMatches.length === 1 && symbolMatches.length === 1 && isinMatches[0].id !== symbolMatches[0].id)) {
+        validationIssues.push({ slug: rawItem.slug, warnings: [], errors: ['Provider identifiers resolve to conflicting IPO rows'] });
+        continue;
+      }
+      const matchedIpo = isinMatches[0] ?? symbolMatches[0] ?? slugMatches[0] ?? stableMatches[0];
+
+      const existingIpo: typeof ipos.$inferSelect | undefined = matchedIpo ? cleanExistingIpo(matchedIpo) : undefined;
 
       let existingDates: typeof ipoDates.$inferSelect | undefined = undefined;
       if (existingIpo) {
@@ -121,36 +202,12 @@ export async function saveIngestionDataToNeon(
           .from(ipoDates)
           .where(eq(ipoDates.ipoId, existingIpo.id))
           .limit(1);
-        existingDates = foundDates;
+        existingDates = foundDates ? cleanExistingDates(foundDates) : undefined;
       }
-
-      // Resolve a logo only when neither the provider nor Neon already has one.
-      // This is deliberately before validation so the verified URL is persisted
-      // with the same IPO upsert and is not fetched on every read.
-      let resolvedLogoUrl = rawItem.logoUrl || existingIpo?.logoUrl || null;
-      let resolvedLogoSource = existingIpo?.logoSource || (rawItem.logoUrl ? providerId : null);
-      if (!resolvedLogoUrl) {
-        resolvedLogoUrl = await getIpoLogoUrl({
-          isin: rawItem.isin,
-          symbol: rawItem.symbol,
-          brandSlug: rawItem.slug,
-          companyName: rawItem.companyName,
-          officialWebsite: rawItem.officialWebsite,
-        });
-        if (resolvedLogoUrl) {
-          resolvedLogoSource = resolvedLogoUrl.includes('brandfetch') ? 'brandfetch'
-            : resolvedLogoUrl.includes('shareperks') ? 'shareperks'
-            : resolvedLogoUrl.includes('dharun') ? 'dharun'
-            : 'provider';
-        }
-      }
-      const itemForValidation = resolvedLogoUrl
-        ? { ...rawItem, logoUrl: resolvedLogoUrl }
-        : rawItem;
 
       // Run validation with existing DB context
       const validation = validateIpoPayload(
-        itemForValidation,
+        rawItem,
         existingIpo
           ? {
               status: existingIpo.status,
@@ -207,10 +264,18 @@ export async function saveIngestionDataToNeon(
       }
       const mergedIpo = mergeIpoRecord(existingIpo, item);
       mergedIpo.isArchived = false;
-      mergedIpo.logoSource = resolvedLogoSource;
-      mergedIpo.logoFetchedAt = existingIpo?.logoFetchedAt ?? (resolvedLogoUrl ? fetchedAt : null);
+      mergedIpo.logoSource = existingIpo?.logoSource ?? null;
+      mergedIpo.logoFetchedAt = existingIpo?.logoFetchedAt ?? null;
       const priorMetadata = (existingIpo?.sourceMetadata ?? {}) as IpoSourceMetadata;
       const officialDocument = isOfficialDocumentPayload(item);
+      // Static offer terms are first-write cached. Only an IPO row accompanied
+      // by an official offer document may revise already populated terms.
+      if (existingIpo && !officialDocument) {
+        for (const field of ['priceBandMin', 'priceBandMax', 'lotSize', 'issueSizeCrores', 'freshIssueCrores', 'ofsCrores', 'faceValue', 'listingExchange', 'registrar', 'registrarUrl'] as const) {
+          const previous = existingIpo[field];
+          if (previous !== null && previous !== undefined && previous !== '') mergedIpo[field] = previous as never;
+        }
+      }
       const sourceMetadata: IpoSourceMetadata = { fields: { ...(priorMetadata.fields ?? {}) } };
       for (const field of DOCUMENT_FIELDS) {
         const value = item[field];
@@ -261,6 +326,11 @@ export async function saveIngestionDataToNeon(
           logoUrl: mergedIpo.logoUrl,
           logoSource: mergedIpo.logoSource,
           logoFetchedAt: mergedIpo.logoFetchedAt,
+          officialWebsite: mergedIpo.officialWebsite,
+          logoAttemptedAt: mergedIpo.logoAttemptedAt,
+          logoStatus: mergedIpo.logoStatus,
+          lastPreListingRumor: mergedIpo.lastPreListingRumor,
+          lastPreListingRumorAt: mergedIpo.lastPreListingRumorAt,
           description: mergedIpo.description,
           strengths: mergedIpo.strengths,
           risks: mergedIpo.risks,
@@ -297,6 +367,11 @@ export async function saveIngestionDataToNeon(
             logoUrl: mergedIpo.logoUrl,
             logoSource: mergedIpo.logoSource,
             logoFetchedAt: mergedIpo.logoFetchedAt,
+            officialWebsite: mergedIpo.officialWebsite,
+            logoAttemptedAt: mergedIpo.logoAttemptedAt,
+            logoStatus: mergedIpo.logoStatus,
+            lastPreListingRumor: mergedIpo.lastPreListingRumor,
+            lastPreListingRumorAt: mergedIpo.lastPreListingRumorAt,
             description: mergedIpo.description,
             strengths: mergedIpo.strengths,
             risks: mergedIpo.risks,
@@ -310,6 +385,12 @@ export async function saveIngestionDataToNeon(
 
       // 2. Field-level non-destructive merge of IPO dates
       const mergedDates = mergeIpoDates(existingDates, item.dates);
+      if (existingDates && !officialDocument) {
+        for (const field of ['offerStartDate', 'offerEndDate', 'allotmentDate', 'unblockingDate', 'creditToDematDate', 'listingDate'] as const) {
+          const previous = existingDates[field];
+          if (previous !== null && previous !== undefined && previous !== '') mergedDates[field] = previous as never;
+        }
+      }
 
       if (
         upsertedIpo &&
@@ -384,210 +465,116 @@ export async function saveIngestionDataToNeon(
       if (item.currentPrice && listedDate && listedDate <= asOfDate) {
         marketQuotes.set(upsertedIpo.id, { ltp: item.currentPrice, lastUpdated: fetchedAt.toISOString(), source: providerName });
       }
-
-      // 4. Field-level non-destructive merge for GMP snapshots
-      const matchingGmp = gmpData.filter((g) => g.companySlug === item.slug);
-      for (const gmp of matchingGmp) {
-        if (item.status === 'LISTED' || !isBeforeListing(fetchedAt, listedDate) || !isBeforeListing(gmp.sourceTimestamp, listedDate)) continue;
-        const gmpValidation = validateGmpPayload(gmp);
-        if (gmpValidation.isValid && gmpValidation.data) {
-          const [latestExistingGmp] = await db
-            .select()
-            .from(ipoGmpHistory)
-            .where(eq(ipoGmpHistory.ipoId, upsertedIpo.id))
-            .orderBy(desc(ipoGmpHistory.sourceTimestamp))
-            .limit(1);
-
-          // Prevent duplicate snapshots for the same IPO when sourceTimestamp is identical to an already stored snapshot
-          const incomingTime = new Date(gmpValidation.data.sourceTimestamp).getTime();
-          if (
-            latestExistingGmp?.sourceTimestamp &&
-            new Date(latestExistingGmp.sourceTimestamp).getTime() === incomingTime
-          ) {
-            continue;
-          }
-
-          const [existingSameTimestamp] = await db
-            .select({ id: ipoGmpHistory.id })
-            .from(ipoGmpHistory)
-            .where(
-              and(
-                eq(ipoGmpHistory.ipoId, upsertedIpo.id),
-                eq(ipoGmpHistory.sourceTimestamp, gmpValidation.data.sourceTimestamp)
-              )
-            )
-            .limit(1);
-
-          if (existingSameTimestamp) {
-            continue;
-          }
-
-          const mergedGmp = mergeGmpSnapshot(latestExistingGmp, gmpValidation.data);
-
-          await db.insert(ipoGmpHistory).values({
-            ipoId: upsertedIpo.id,
-            dataSourceId,
-            gmpAmount: mergedGmp.gmpAmount,
-            gmpPercentage: mergedGmp.gmpPercentage,
-            estimatedListingPrice: mergedGmp.estimatedListingPrice,
-            sourceTimestamp: gmpValidation.data.sourceTimestamp,
-            fetchedTimestamp: fetchedAt,
-            verificationStatus: 'PROVISIONAL',
-          });
-        }
-      }
-
-      // 5. Field-level non-destructive merge for Subscription snapshots
-      const matchingSubs = subscriptionData.filter((s) => s.companySlug === item.slug);
-      for (const sub of matchingSubs) {
-        const subValidation = validateSubscriptionPayload(sub);
-        if (subValidation.isValid && subValidation.data) {
-          const [latestExistingSub] = await db
-            .select()
-            .from(ipoSubscriptionHistory)
-            .where(eq(ipoSubscriptionHistory.ipoId, upsertedIpo.id))
-            .orderBy(desc(ipoSubscriptionHistory.snapshotTimestamp))
-            .limit(1);
-
-          const mergedSub = mergeSubscriptionSnapshot(latestExistingSub, subValidation.data);
-          if (latestExistingSub &&
-              latestExistingSub.snapshotTimestamp.getTime() >= subValidation.data.snapshotTimestamp.getTime() &&
-              Object.entries(mergedSub).every(([key, value]) => {
-                const previous = latestExistingSub[key as keyof typeof mergedSub];
-                return previous === value || (previous != null && value != null && Number(previous) === Number(value));
-              })) continue;
-
-          await db.insert(ipoSubscriptionHistory).values({
-            ipoId: upsertedIpo.id,
-            dataSourceId,
-            snapshotTimestamp: subValidation.data.snapshotTimestamp,
-            qibSubscription: mergedSub.qibSubscription,
-            niiSubscription: mergedSub.niiSubscription,
-            bNiiSubscription: mergedSub.bNiiSubscription,
-            sNiiSubscription: mergedSub.sNiiSubscription,
-            retailSubscription: mergedSub.retailSubscription,
-            employeeSubscription: mergedSub.employeeSubscription,
-            shareholderSubscription: mergedSub.shareholderSubscription,
-            totalSubscription: mergedSub.totalSubscription,
-            sharesOffered: mergedSub.sharesOffered,
-            sharesBid: mergedSub.sharesBid,
-            fetchedTimestamp: fetchedAt,
-          });
-        }
-      }
     }
 
-    // Process standalone / dynamic-only GMP data for existing DB IPOs
-    const processedSlugs = new Set(ipoList.map((item) => item.slug));
+    // Resolve dynamic feed rows by stable identity first, then normalized name
+    // as a unique fallback. Ambiguous names are intentionally left untouched.
+    const catalogRows = await db.select({
+      id: ipos.id, slug: ipos.slug, companyName: ipos.companyName, symbol: ipos.symbol, isin: ipos.isin,
+      status: ipos.status, isArchived: ipos.isArchived, listingDate: ipoDates.listingDate,
+      offerStartDate: ipoDates.offerStartDate, offerEndDate: ipoDates.offerEndDate,
+    }).from(ipos).leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id));
 
     for (const gmp of gmpData) {
-      if (processedSlugs.has(gmp.companySlug)) continue;
-      const [existingIpo] = await db
-        .select({ id: ipos.id, status: ipos.status, listingDate: ipoDates.listingDate })
-        .from(ipos)
-        .leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
-        .where(eq(ipos.slug, gmp.companySlug))
-        .limit(1);
+      const matches = catalogRows.filter((row) => !row.isArchived && matchesProviderIdentity(gmp, row));
+      if (matches.length !== 1) continue;
+      const target = matches[0];
+      const listingDate = target.listingDate ? String(target.listingDate) : undefined;
+      const closeDate = target.offerEndDate ? String(target.offerEndDate) : undefined;
+      if (!['UPCOMING', 'OPEN'].includes(target.status) || (closeDate && closeDate < asOfDate) ||
+          (listingDate && listingDate <= asOfDate) || !isBeforeListing(fetchedAt, listingDate) ||
+          !isBeforeListing(gmp.sourceTimestamp, listingDate)) continue;
 
-      if (existingIpo && existingIpo.status !== 'LISTED' && isBeforeListing(fetchedAt, existingIpo.listingDate ?? undefined) &&
-          isBeforeListing(gmp.sourceTimestamp, existingIpo.listingDate ?? undefined)) {
-        const gmpValidation = validateGmpPayload(gmp);
-        if (gmpValidation.isValid && gmpValidation.data) {
-          const [latestExistingGmp] = await db
-            .select()
-            .from(ipoGmpHistory)
-            .where(eq(ipoGmpHistory.ipoId, existingIpo.id))
-            .orderBy(desc(ipoGmpHistory.sourceTimestamp))
-            .limit(1);
+      const validation = validateGmpPayload(gmp);
+      if (!validation.isValid || !validation.data) continue;
+      const [latest] = await db.select().from(ipoGmpHistory)
+        .where(eq(ipoGmpHistory.ipoId, target.id)).limit(1);
+      const sourceTime = validation.data.sourceTimestamp.getTime();
+      if (latest?.sourceTimestamp && sourceTime < latest.sourceTimestamp.getTime()) continue;
+      if (latest?.sourceTimestamp && sourceTime === latest.sourceTimestamp.getTime() &&
+          Number(latest.gmpAmount) === validation.data.gmpAmount && Number(latest.gmpPercentage) === validation.data.gmpPercentage) continue;
 
-          // Prevent duplicate snapshots for the same IPO when sourceTimestamp is identical to an already stored snapshot
-          const incomingTime = new Date(gmpValidation.data.sourceTimestamp).getTime();
-          if (
-            latestExistingGmp?.sourceTimestamp &&
-            new Date(latestExistingGmp.sourceTimestamp).getTime() === incomingTime
-          ) {
-            continue;
-          }
-
-          const [existingSameTimestamp] = await db
-            .select({ id: ipoGmpHistory.id })
-            .from(ipoGmpHistory)
-            .where(
-              and(
-                eq(ipoGmpHistory.ipoId, existingIpo.id),
-                eq(ipoGmpHistory.sourceTimestamp, gmpValidation.data.sourceTimestamp)
-              )
-            )
-            .limit(1);
-
-          if (existingSameTimestamp) {
-            continue;
-          }
-
-          const mergedGmp = mergeGmpSnapshot(latestExistingGmp, gmpValidation.data);
-
-          await db.insert(ipoGmpHistory).values({
-            ipoId: existingIpo.id,
-            dataSourceId,
-            gmpAmount: mergedGmp.gmpAmount,
-            gmpPercentage: mergedGmp.gmpPercentage,
-            estimatedListingPrice: mergedGmp.estimatedListingPrice,
-            sourceTimestamp: gmpValidation.data.sourceTimestamp,
-            fetchedTimestamp: fetchedAt,
-            verificationStatus: 'PROVISIONAL',
-          });
-
-          savedIposCount++;
-        }
-      }
+      const merged = mergeGmpSnapshot(latest, validation.data);
+      await db.insert(ipoGmpHistory).values({
+        ipoId: target.id, dataSourceId,
+        gmpAmount: merged.gmpAmount,
+        gmpPercentage: merged.gmpPercentage,
+        estimatedListingPrice: merged.estimatedListingPrice,
+        sourceTimestamp: validation.data.sourceTimestamp,
+        fetchedTimestamp: fetchedAt,
+        verificationStatus: 'PROVISIONAL',
+      }).onConflictDoUpdate({
+        target: ipoGmpHistory.ipoId,
+        set: {
+          dataSourceId,
+          gmpAmount: merged.gmpAmount,
+          gmpPercentage: merged.gmpPercentage,
+          estimatedListingPrice: merged.estimatedListingPrice,
+          sourceTimestamp: validation.data.sourceTimestamp,
+          fetchedTimestamp: fetchedAt,
+          verificationStatus: 'PROVISIONAL',
+        },
+        setWhere: sql`EXCLUDED.source_timestamp > ${ipoGmpHistory.sourceTimestamp}
+          OR (EXCLUDED.source_timestamp = ${ipoGmpHistory.sourceTimestamp}
+            AND EXCLUDED.fetched_timestamp > ${ipoGmpHistory.fetchedTimestamp})`,
+      });
+      savedIposCount++;
     }
 
     for (const sub of subscriptionData) {
-      if (processedSlugs.has(sub.companySlug)) continue;
-      const [existingIpo] = await db
-        .select()
-        .from(ipos)
-        .where(eq(ipos.slug, sub.companySlug))
-        .limit(1);
+      const matches = catalogRows.filter((row) => !row.isArchived && matchesProviderIdentity(sub, row));
+      if (matches.length !== 1) continue;
+      const target = matches[0];
+      const openDate = target.offerStartDate ? String(target.offerStartDate) : undefined;
+      const closeDate = target.offerEndDate ? String(target.offerEndDate) : undefined;
+      if (target.status !== 'OPEN' || (openDate && openDate > asOfDate) || (closeDate && closeDate < asOfDate)) continue;
 
-      if (existingIpo) {
-        const subValidation = validateSubscriptionPayload(sub);
-        if (subValidation.isValid && subValidation.data) {
-          const [latestExistingSub] = await db
-            .select()
-            .from(ipoSubscriptionHistory)
-            .where(eq(ipoSubscriptionHistory.ipoId, existingIpo.id))
-            .orderBy(desc(ipoSubscriptionHistory.snapshotTimestamp))
-            .limit(1);
+      const validation = validateSubscriptionPayload(sub);
+      if (!validation.isValid || !validation.data) continue;
+      const [latest] = await db.select().from(ipoSubscriptionHistory)
+        .where(eq(ipoSubscriptionHistory.ipoId, target.id)).limit(1);
+      if (latest && latest.snapshotTimestamp.getTime() > validation.data.snapshotTimestamp.getTime()) continue;
+      const merged = mergeSubscriptionSnapshot(latest, validation.data);
+      if (latest && latest.snapshotTimestamp.getTime() === validation.data.snapshotTimestamp.getTime() &&
+          Number(latest.totalSubscription) === Number(merged.totalSubscription) &&
+          Number(latest.qibSubscription || 0) === Number(merged.qibSubscription || 0) &&
+          Number(latest.niiSubscription || 0) === Number(merged.niiSubscription || 0) &&
+          Number(latest.retailSubscription || 0) === Number(merged.retailSubscription || 0)) continue;
 
-          const mergedSub = mergeSubscriptionSnapshot(latestExistingSub, subValidation.data);
-          if (latestExistingSub &&
-              latestExistingSub.snapshotTimestamp.getTime() >= subValidation.data.snapshotTimestamp.getTime() &&
-              Object.entries(mergedSub).every(([key, value]) => {
-                const previous = latestExistingSub[key as keyof typeof mergedSub];
-                return previous === value || (previous != null && value != null && Number(previous) === Number(value));
-              })) continue;
-
-          await db.insert(ipoSubscriptionHistory).values({
-            ipoId: existingIpo.id,
-            dataSourceId,
-            snapshotTimestamp: subValidation.data.snapshotTimestamp,
-            qibSubscription: mergedSub.qibSubscription,
-            niiSubscription: mergedSub.niiSubscription,
-            bNiiSubscription: mergedSub.bNiiSubscription,
-            sNiiSubscription: mergedSub.sNiiSubscription,
-            retailSubscription: mergedSub.retailSubscription,
-            employeeSubscription: mergedSub.employeeSubscription,
-            shareholderSubscription: mergedSub.shareholderSubscription,
-            totalSubscription: mergedSub.totalSubscription,
-            sharesOffered: mergedSub.sharesOffered,
-            sharesBid: mergedSub.sharesBid,
-            fetchedTimestamp: fetchedAt,
-          });
-
-          savedIposCount++;
-        }
-      }
+      await db.insert(ipoSubscriptionHistory).values({
+        ipoId: target.id, dataSourceId,
+        snapshotTimestamp: validation.data.snapshotTimestamp,
+        qibSubscription: merged.qibSubscription,
+        niiSubscription: merged.niiSubscription,
+        bNiiSubscription: merged.bNiiSubscription,
+        sNiiSubscription: merged.sNiiSubscription,
+        retailSubscription: merged.retailSubscription,
+        employeeSubscription: merged.employeeSubscription,
+        shareholderSubscription: merged.shareholderSubscription,
+        totalSubscription: merged.totalSubscription,
+        sharesOffered: merged.sharesOffered,
+        sharesBid: merged.sharesBid,
+        fetchedTimestamp: fetchedAt,
+      }).onConflictDoUpdate({
+        target: ipoSubscriptionHistory.ipoId,
+        set: {
+          dataSourceId,
+          snapshotTimestamp: validation.data.snapshotTimestamp,
+          qibSubscription: merged.qibSubscription,
+          niiSubscription: merged.niiSubscription,
+          bNiiSubscription: merged.bNiiSubscription,
+          sNiiSubscription: merged.sNiiSubscription,
+          retailSubscription: merged.retailSubscription,
+          employeeSubscription: merged.employeeSubscription,
+          shareholderSubscription: merged.shareholderSubscription,
+          totalSubscription: merged.totalSubscription,
+          sharesOffered: merged.sharesOffered,
+          sharesBid: merged.sharesBid,
+          fetchedTimestamp: fetchedAt,
+        },
+        setWhere: sql`EXCLUDED.snapshot_timestamp >= ${ipoSubscriptionHistory.snapshotTimestamp}`,
+      });
+      savedIposCount++;
     }
 
     await saveMarketQuoteSnapshot(marketQuotes);

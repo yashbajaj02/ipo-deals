@@ -30,7 +30,7 @@ export async function GET(req: NextRequest) {
       let plainPan = '';
       try {
         plainPan = decryptPan(r.panNumber);
-      } catch (err) {
+      } catch {
         console.error('[PAN] Decryption error for record id:', r.id);
       }
       return {

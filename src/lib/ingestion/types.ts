@@ -56,6 +56,9 @@ export type NormalizedIpoPayload = z.infer<typeof NormalizedIpoPayloadSchema>;
 // Normalized GMP Payload
 export const NormalizedGmpPayloadSchema = z.object({
   companySlug: z.string(),
+  companyName: z.string().nullable().optional(),
+  symbol: z.string().nullable().optional(),
+  isin: z.string().nullable().optional(),
   gmpAmount: z.number(),
   gmpPercentage: z.number(),
   estimatedListingPrice: z.number().nullable().optional(),
@@ -67,6 +70,9 @@ export type NormalizedGmpPayload = z.infer<typeof NormalizedGmpPayloadSchema>;
 // Normalized Subscription Payload
 export const NormalizedSubscriptionPayloadSchema = z.object({
   companySlug: z.string(),
+  companyName: z.string().nullable().optional(),
+  symbol: z.string().nullable().optional(),
+  isin: z.string().nullable().optional(),
   snapshotTimestamp: z.date(),
   qibSubscription: z.number().nullable().optional(),
   niiSubscription: z.number().nullable().optional(),
@@ -86,7 +92,7 @@ export type NormalizedSubscriptionPayload = z.infer<typeof NormalizedSubscriptio
 export interface ExternalIpoProviderAdapter {
   readonly providerId: string;
   readonly providerName: string;
-  readonly priorityRank: number; // 1 is highest priority (1. IPO Guru, 2. IPO Alerts, 3. Upstox)
+  readonly priorityRank: number; // Lower values indicate higher catalog-provider priority.
 
   isConfigured(): boolean;
   fetchIpos(): Promise<NormalizedIpoPayload[]>;

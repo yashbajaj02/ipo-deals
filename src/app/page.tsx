@@ -359,7 +359,7 @@ export default function HomePage() {
                   <InlineSelect label="Sort IPOs" value={sortOrder} onChange={setSortOrder} options={[
                     { value: 'schedule', label: 'By schedule' },
                     { value: 'latest', label: 'Newest first' },
-                    { value: 'gmp', label: activeSubTab === 'PAST' ? 'Highest last GMP' : 'Highest GMP' },
+                    { value: 'gmp', label: activeSubTab === 'PAST' ? 'Highest last rumor' : 'Highest rumor' },
                     { value: 'subscription', label: 'Most subscribed' },
                     { value: 'name', label: 'Company A–Z' },
                   ]} />

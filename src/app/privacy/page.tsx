@@ -125,7 +125,7 @@ export default function PrivacyPage() {
               <ul className="list-disc pl-5 space-y-1 text-slate-600 dark:text-slate-300">
                 <li><strong>Google OAuth 2.0:</strong> Handles user authentication. No user financial data or saved PANs are ever shared back with Google.</li>
                 <li><strong>Official IPO Registrars (Link Intime, KFintech, Bigshare):</strong> The app can open the official registrar website. Entering an identifier on that website is handled by the registrar.</li>
-                <li><strong>Data Providers & Utilities (IPO Alerts, IPO Guru, Upstox, Gemini):</strong> Public market stats and AI descriptions are retrieved server-side. No user data is transmitted to these providers.</li>
+                <li><strong>Data Providers & Utilities (IPO Alerts, IPO Guru, IndianAPI, Gemini, and Groq):</strong> Public market stats and AI descriptions are retrieved server-side. No user data is transmitted to these providers.</li>
                 <li><strong>Neon PostgreSQL:</strong> Encrypted serverless database hosting user accounts, sessions, and PAN records.</li>
               </ul>
             </section>

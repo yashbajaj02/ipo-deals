@@ -11,9 +11,9 @@ interface GmpSnapshotProps {
 }
 
 export function GmpSnapshot({ ipos, onSelect }: GmpSnapshotProps) {
-  // Sort by highest GMP gain percentage
+  // Sort by highest reported rumor premium percentage
   const sorted = [...ipos]
-    .filter((i) => (i.gmp?.amount ?? 0) > 0)
+    .filter((i) => !i.gmp?.isStale && (i.gmp?.amount ?? 0) > 0)
     .sort((a, b) => (b.gmp?.percentage ?? 0) - (a.gmp?.percentage ?? 0));
 
   return (
@@ -25,7 +25,7 @@ export function GmpSnapshot({ ipos, onSelect }: GmpSnapshotProps) {
           </div>
           <div>
             <h3 className="font-bold text-base text-[#dfe2ee]">
-              Grey Market Premium (GMP) Snapshot
+              IPO Rumor Snapshot
             </h3>
             <p className="text-xs text-[#859588]">
               Estimated listing premiums based on market sentiment observations
@@ -46,7 +46,7 @@ export function GmpSnapshot({ ipos, onSelect }: GmpSnapshotProps) {
             <tr className="border-b border-white/5 text-[10px] uppercase font-semibold text-[#859588] tracking-wider">
               <th className="pb-2">Company / Board</th>
               <th className="pb-2 font-numeric text-right">Issue Price</th>
-              <th className="pb-2 font-numeric text-right">Latest GMP</th>
+              <th className="pb-2 font-numeric text-right">Latest rumor</th>
               <th className="pb-2 font-numeric text-right">Est. Listing Price</th>
               <th className="pb-2 text-right hidden sm:table-cell">Source & Time</th>
             </tr>

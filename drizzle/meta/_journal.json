@@ -64,6 +64,13 @@
       "when": 1790501200000,
       "tag": "0008_logo_provenance",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796891661000,
+      "tag": "0009_pipeline_latest_only",
+      "breakpoints": true
     }
   ]
 }

@@ -10,7 +10,7 @@ import {
   ipoListingResults,
   ipoActionScores,
 } from '@/db/schema';
-import { desc, and, eq, gte, lte, isNotNull, ne, inArray, sql } from 'drizzle-orm';
+import { desc, and, eq, gte, lte, isNotNull, ne, inArray } from 'drizzle-orm';
 import { IpoItem, IpoGmpPoint, IpoAction, IpoActionConfidence, IpoActionBreakdown } from '@/types/ipo';
 import { compareIpoByDateAsc } from '@/lib/utils';
 import { readMarketQuoteSnapshot } from './market-quote-snapshot';
@@ -25,23 +25,55 @@ function formatGmpProvider(provider: string | null): string | undefined {
   return provider ?? undefined;
 }
 
-function normalizeCompanyIdentity(value: string | null | undefined): string {
-  return String(value ?? '')
-    .toLowerCase()
-    .replace(/\b(limited|ltd|private|india)\b/g, '')
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((token) => token.length > 4 && token.endsWith('s') ? token.slice(0, -1) : token)
-    .join('');
-}
-
 function canonicalRecordScore(item: typeof ipos.$inferSelect): number {
   return (item.isin ? 4 : 0)
     + (item.symbol && !['UNKNOWN', 'TBD', 'N/A', 'NA'].includes(item.symbol.toUpperCase()) ? 2 : 0)
     + (item.logoUrl ? 1 : 0)
     + (item.rhpUrl || item.drhpUrl ? 1 : 0)
     + (item.updatedAt ? item.updatedAt.getTime() / 1e13 : 0);
+}
+
+/**
+ * A read-time identity must be stable. Legal-name normalization is deliberately
+ * not used here: two issuers can share a short name, while provider slugs can
+ * change. Prefer exchange identifiers and only use the row slug as a final key.
+ */
+function stableIpoIdentity(item: typeof ipos.$inferSelect): string {
+  const isin = item.isin?.trim().toUpperCase();
+  if (isin) return `isin:${isin}`;
+  const symbol = item.symbol?.trim().toUpperCase();
+  if (symbol && !['UNKNOWN', 'TBD', 'N/A', 'NA'].includes(symbol)) return `symbol:${symbol}`;
+  return `slug:${item.slug.trim().toLowerCase()}`;
+}
+
+const GMP_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
+
+function gmpStaleState(row: GmpQuote | null, status: IpoItem['status'], feedStage?: IpoItem['feedStage']): { isStale: boolean; reason?: string } {
+  if (!row) return { isStale: false };
+  if (status === 'CLOSED' || status === 'LISTED' || feedStage === 'PAST') {
+    return { isStale: true, reason: 'IPO is closed/listed' };
+  }
+  if (!row.sourceTimestamp || Date.now() - row.sourceTimestamp.getTime() > GMP_STALE_AFTER_MS) {
+    return { isStale: true, reason: 'Quote older than 24 hours' };
+  }
+  return { isStale: false };
+}
+
+function frozenPreListingGmp(item: typeof ipos.$inferSelect, priceBandMax?: number): IpoItem['gmp'] {
+  if (item.lastPreListingRumor == null || !['CLOSED', 'LISTED'].includes(item.status)) return undefined;
+  const amount = Number(item.lastPreListingRumor);
+  if (!Number.isFinite(amount)) return undefined;
+  const date = item.lastPreListingRumorAt;
+  return {
+    amount,
+    percentage: priceBandMax && priceBandMax > 0 ? amount / priceBandMax * 100 : 0,
+    estimatedListingPrice: priceBandMax != null ? priceBandMax + amount : undefined,
+    source: 'IPO Guru',
+    sourceTimestamp: date?.toISOString(),
+    isStale: true,
+    staleReason: 'Last saved pre-listing Rumors quote',
+    history: date ? [{ date: formatDateToIST(date) || date.toISOString().slice(0, 10), gmpAmount: amount, gmpPercentage: priceBandMax && priceBandMax > 0 ? amount / priceBandMax * 100 : 0 }] : [],
+  };
 }
 
 function selectGmpQuotes() {
@@ -203,19 +235,17 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
       if (!actionScoresMap.has(a.ipoId)) actionScoresMap.set(a.ipoId, a);
     }
 
-    // Providers frequently publish the same IPO with different slugs or legal suffixes.
-    // Reconcile related rows at read time so yesterday's GMP/subscription snapshot remains
-    // visible on today's canonical row without spending another provider request.
-    const relatedIdsByCompany = new Map<string, string[]>();
-    const canonicalIdByCompany = new Map<string, string>();
+    // Deduplicate only when a stable identifier is identical. Never merge by a
+    // normalized company name: that caused historical GMP from a provisional row
+    // to appear on a different live IPO.
+    const canonicalIdByIdentity = new Map<string, string>();
     for (const item of allIpos) {
-      const key = normalizeCompanyIdentity(item.companyName);
-      if (!key) continue;
-      relatedIdsByCompany.set(key, [...(relatedIdsByCompany.get(key) ?? []), item.id]);
-      const currentId = canonicalIdByCompany.get(key);
+      if (item.isArchived || !isCanonicalIpo(item)) continue;
+      const key = stableIpoIdentity(item);
+      const currentId = canonicalIdByIdentity.get(key);
       const current = currentId ? allIpos.find((candidate) => candidate.id === currentId) : undefined;
       if (!current || canonicalRecordScore(item) > canonicalRecordScore(current)) {
-        canonicalIdByCompany.set(key, item.id);
+        canonicalIdByIdentity.set(key, item.id);
       }
     }
 
@@ -224,22 +254,13 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
     const activityCutoff = getDaysPriorIST(asOfDate, 7);
     const mapped: IpoItem[] = allIpos.flatMap((item) => {
       if (item.isArchived || !isCanonicalIpo(item)) return [];
-      if (canonicalIdByCompany.get(normalizeCompanyIdentity(item.companyName)) !== item.id) return [];
+      if (canonicalIdByIdentity.get(stableIpoIdentity(item)) !== item.id) return [];
       const d = datesMap.get(item.id);
-      const relatedIds = relatedIdsByCompany.get(normalizeCompanyIdentity(item.companyName)) ?? [item.id];
-      const relatedItems = relatedIds
-        .map((id) => allIpos.find((candidate) => candidate.id === id))
-        .filter((candidate): candidate is typeof item => Boolean(candidate));
-      const preferredLogo = relatedItems
-        .filter((candidate) => Boolean(candidate.logoUrl))
-        .sort((a, b) => {
-          const sourceScore = (source: string | null) => source === 'ipo_guru' || source === 'ipo_alerts' || source === 'provider' ? 2 : source === 'brandfetch' ? 1 : 0;
-          return sourceScore(b.logoSource) - sourceScore(a.logoSource);
-        })[0];
-      const ipoGmpRows = relatedIds.flatMap((id) => gmpHistoryMap.get(id) || [])
+      const preferredLogo = item;
+      const ipoGmpRows = (gmpHistoryMap.get(item.id) || [])
         .sort((a, b) => b.sourceTimestamp.getTime() - a.sourceTimestamp.getTime());
-      const s = relatedIds.map((id) => subsMap.get(id)).find(Boolean);
-      const l = relatedIds.map((id) => listingMap.get(id)).find(Boolean);
+      const s = subsMap.get(item.id);
+      const l = listingMap.get(item.id);
 
       // Filter out invalid or artificial zero fallback GMP records
       const validGmpRows = ipoGmpRows.filter((row) => {
@@ -250,7 +271,7 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         return amt !== 0 || pct !== 0 || row.provider === 'ipo_guru' || row.provider === 'ipo_alerts';
       });
 
-      const activeGmpRow = validGmpRows.length > 0 ? validGmpRows[0] : null;
+      const latestGmpRow = validGmpRows.length > 0 ? validGmpRows[0] : null;
       const gmpHistoryPoints: IpoGmpPoint[] = validGmpRows.map((row) => ({
         date: formatDateToIST(row.sourceTimestamp) || (row.sourceTimestamp ? row.sourceTimestamp.toISOString().split('T')[0] : '—'),
         gmpAmount: Number(row.gmpAmount),
@@ -280,6 +301,8 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
       const dates = { offerStartDate, offerEndDate, allotmentDate, listingDate };
       const pastDate = getPastIpoDate(dates, asOfDate);
       const feedStage = getIpoFeedStage(dynamicStatus, dates, asOfDate);
+      const gmpStaleness = gmpStaleState(latestGmpRow, dynamicStatus, feedStage);
+      const liveGmpRow = gmpStaleness.isStale ? null : latestGmpRow;
       const retentionDate = listingDate ?? allotmentDate;
       if (feedStage === 'PAST' && (!retentionDate || retentionDate < activityCutoff)) {
         return [];
@@ -311,7 +334,12 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
       let actionConfidence: IpoActionConfidence;
       let actionBreakdown: IpoActionBreakdown;
 
-      if (cachedScore) {
+      // A cached recommendation has no input fingerprint, so it cannot be
+      // trusted while GMP rows exist: those rows may have changed since the
+      // score was written, or the latest quote may now be stale. Recalculate
+      // from the current read-layer inputs in that case. A cache without a GMP
+      // component remains safe to reuse when the IPO has no GMP history.
+      if (cachedScore && !latestGmpRow && cachedScore.gmpScore == null) {
         action = (cachedScore.action as IpoAction) || 'MAY_APPLY';
         actionScore = Number(cachedScore.score) || 50;
         actionConfidence = (cachedScore.confidence as IpoActionConfidence) || 'LOW';
@@ -375,10 +403,10 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
           description: item.description || undefined,
           strengths: Array.isArray(item.strengths) ? (item.strengths as string[]) : undefined,
           risks: Array.isArray(item.risks) ? (item.risks as string[]) : undefined,
-          gmp: activeGmpRow
+          gmp: liveGmpRow
             ? {
-                amount: Number(activeGmpRow.gmpAmount),
-                percentage: Number(activeGmpRow.gmpPercentage || 0),
+                amount: Number(liveGmpRow.gmpAmount),
+                percentage: Number(liveGmpRow.gmpPercentage || 0),
                 history: gmpHistoryPoints,
               }
             : undefined,
@@ -438,8 +466,11 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         logoUrl: preferredLogo?.logoUrl || item.logoUrl || undefined,
         logoSource: preferredLogo?.logoSource || item.logoSource || undefined,
         logoFetchedAt: preferredLogo?.logoFetchedAt?.toISOString() || item.logoFetchedAt?.toISOString() || undefined,
+        logoStatus: item.logoStatus === 'verified' || item.logoStatus === 'not_found' || item.logoStatus === 'error' ? item.logoStatus : undefined,
+        lastPreListingRumor: item.lastPreListingRumor != null && Number.isFinite(Number(item.lastPreListingRumor)) ? Number(item.lastPreListingRumor) : undefined,
+        lastPreListingRumorAt: item.lastPreListingRumorAt?.toISOString() || undefined,
         description: item.description || undefined,
-        aiDescription: research.text,
+        aiDescription: research.sources?.length ? research.text : undefined,
         aiResearchSources: research.sources,
         issueResearch: research.issue,
         researchProviders: research.providers,
@@ -456,20 +487,22 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
           creditToDematDate: creditDate,
           listingDate,
         },
-        gmp: activeGmpRow
+        gmp: latestGmpRow
           ? {
-              amount: Number(activeGmpRow.gmpAmount),
-              percentage: Number(activeGmpRow.gmpPercentage || 0),
-              estimatedListingPrice: activeGmpRow.estimatedListingPrice != null && !isNaN(Number(activeGmpRow.estimatedListingPrice))
-                ? Number(activeGmpRow.estimatedListingPrice)
+              amount: Number(latestGmpRow.gmpAmount),
+              percentage: Number(latestGmpRow.gmpPercentage || 0),
+              estimatedListingPrice: latestGmpRow.estimatedListingPrice != null && !isNaN(Number(latestGmpRow.estimatedListingPrice))
+                ? Number(latestGmpRow.estimatedListingPrice)
                 : priceBandMax != null
-                ? priceBandMax + Number(activeGmpRow.gmpAmount)
+                ? priceBandMax + Number(latestGmpRow.gmpAmount)
                 : undefined,
-              source: formatGmpProvider(activeGmpRow.provider),
-              sourceTimestamp: activeGmpRow.sourceTimestamp ? activeGmpRow.sourceTimestamp.toISOString() : undefined,
+              source: formatGmpProvider(latestGmpRow.provider),
+              sourceTimestamp: latestGmpRow.sourceTimestamp ? latestGmpRow.sourceTimestamp.toISOString() : undefined,
+              isStale: gmpStaleness.isStale,
+              staleReason: gmpStaleness.reason,
               history: gmpHistoryPoints,
             }
-          : undefined,
+          : frozenPreListingGmp(item, priceBandMax),
           subscription: s && s.totalSubscription != null && !isNaN(Number(s.totalSubscription))
             ? {
                 qib: s.qibSubscription != null && !isNaN(Number(s.qibSubscription)) ? Number(s.qibSubscription) : undefined,
@@ -674,6 +707,7 @@ export async function getRecentPastIpos(options?: {
     } else if (category === 'SME') {
       whereConditions.push(eq(ipos.category, 'SME'));
     }
+    whereConditions.push(eq(ipos.isArchived, false));
 
     const matchedRows = await db
       .select({
@@ -689,7 +723,17 @@ export async function getRecentPastIpos(options?: {
       return [];
     }
 
-    const matchedIds = matchedRows.map((m) => m.ipo.id);
+    const canonicalPastRows = new Map<string, (typeof matchedRows)[number]>();
+    for (const row of matchedRows) {
+      if (!isCanonicalIpo(row.ipo)) continue;
+      const key = stableIpoIdentity(row.ipo);
+      const current = canonicalPastRows.get(key);
+      if (!current || canonicalRecordScore(row.ipo) > canonicalRecordScore(current.ipo)) {
+        canonicalPastRows.set(key, row);
+      }
+    }
+    const dedupedPastRows = [...canonicalPastRows.values()];
+    const matchedIds = dedupedPastRows.map((m) => m.ipo.id);
 
     // Fetch related records strictly for these matched IDs to avoid unnecessary DB usage
     const [matchingGmp, matchingSubs, matchingListings] = await Promise.all([
@@ -725,7 +769,7 @@ export async function getRecentPastIpos(options?: {
     }
 
     // Build IpoItem list
-    const items: IpoItem[] = matchedRows.map(({ ipo: item, dates: d }) => {
+    const items: IpoItem[] = dedupedPastRows.map(({ ipo: item, dates: d }) => {
       const preferredLogo = item;
       const ipoGmpRows = gmpHistoryMap.get(item.id) || [];
       const s = subsMap.get(item.id);
@@ -792,6 +836,9 @@ export async function getRecentPastIpos(options?: {
         logoUrl: preferredLogo?.logoUrl || item.logoUrl || undefined,
         logoSource: preferredLogo?.logoSource || item.logoSource || undefined,
         logoFetchedAt: preferredLogo?.logoFetchedAt?.toISOString() || item.logoFetchedAt?.toISOString() || undefined,
+        logoStatus: item.logoStatus === 'verified' || item.logoStatus === 'not_found' || item.logoStatus === 'error' ? item.logoStatus : undefined,
+        lastPreListingRumor: item.lastPreListingRumor != null && Number.isFinite(Number(item.lastPreListingRumor)) ? Number(item.lastPreListingRumor) : undefined,
+        lastPreListingRumorAt: item.lastPreListingRumorAt?.toISOString() || undefined,
         description: item.description || undefined,
         strengths: Array.isArray(item.strengths) ? (item.strengths as string[]) : undefined,
         risks: Array.isArray(item.risks) ? (item.risks as string[]) : undefined,
@@ -816,10 +863,12 @@ export async function getRecentPastIpos(options?: {
                 : undefined,
               source: formatGmpProvider(activeGmpRow.provider),
               sourceTimestamp: activeGmpRow.sourceTimestamp ? activeGmpRow.sourceTimestamp.toISOString() : undefined,
+              isStale: true,
+              staleReason: 'IPO is closed/listed',
               history: gmpHistoryPoints,
                 estimatedGainPercent: priceBandMax && Number(priceBandMax) > 0 ? ((Number(priceBandMax) + Number(activeGmpRow.gmpAmount) - Number(priceBandMax)) / Number(priceBandMax)) * 100 : undefined,
             }
-          : undefined,
+          : frozenPreListingGmp(item, priceBandMax),
         subscription: s && s.totalSubscription != null && !isNaN(Number(s.totalSubscription))
           ? {
               qib: s.qibSubscription != null && !isNaN(Number(s.qibSubscription)) ? Number(s.qibSubscription) : undefined,

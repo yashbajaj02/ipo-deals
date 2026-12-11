@@ -4,9 +4,14 @@ import {
   NormalizedGmpPayload,
   NormalizedSubscriptionPayload,
   ProviderQuotaExceededError,
-  ProviderUnavailableError,
 } from '../types';
 import { usageTracker } from '../usage-tracker';
+
+function parseFinancialNumber(value: unknown): number | undefined {
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+  const parsed = Number(String(value).replace(/[₹,\s]/g, '').replace(/(?:INR|crores?|cr\.?|lakh|lakhs)$/i, ''));
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
 
 /**
  * ==============================================================================
@@ -23,7 +28,7 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
   readonly providerName = 'IPO Alerts';
   readonly priorityRank = 1;
 
-  private rawList?: { expiresAt: number; promise: Promise<Record<string, unknown>[]> };
+  private readonly rawPages = new Map<number, { expiresAt: number; promise: Promise<Record<string, unknown>[]> }>();
 
   private getApiKey(): string | undefined {
     return process.env.IPO_ALERTS_KEY || process.env.IPO_ALERTS_API_KEY;
@@ -34,21 +39,29 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
     return Boolean(key && key.trim().length > 0);
   }
 
+  private nextQuotaDay(): Date {
+    const [year, month, day] = usageTracker.getTodayDateStr().split('-').map(Number);
+    return new Date(Date.UTC(year, month - 1, day + 1, -5, -30));
+  }
+
   private async fetchPage(page: number = 1): Promise<{ items: Record<string, unknown>[]; totalPages: number }> {
     const apiKey = this.getApiKey();
     if (!apiKey) return { items: [], totalPages: 0 };
 
     const baseUrl = process.env.IPO_ALERTS_BASE_URL || 'https://api.ipoalerts.in';
-    // Free plan supports /ipos?status=open or /ipos (status=upcoming returns 400 on free plan)
+    // The free plan only allows open IPOs and one record per request. We page
+    // those rows across the five subscription slots rather than spending quota
+    // on unsupported status filters or on a multi-page burst.
     const url = new URL(`${baseUrl}/ipos`);
     url.searchParams.set('status', 'open');
+    url.searchParams.set('limit', '1');
     url.searchParams.set('page', String(page));
-    if (process.env.IPO_ALERTS_INCLUDE_GMP === 'true') {
-      url.searchParams.set('includeGmp', 'true');
-    }
 
     try {
-      await usageTracker.recordRequest(this.providerId);
+      const reserved = await usageTracker.reserveRequest(this.providerId, { details: { endpoint: 'ipos', status: 'open', page } });
+      if (!reserved) {
+        throw new ProviderQuotaExceededError(this.providerId, this.nextQuotaDay(), 'IPO Alerts quota or pacing gate is active.', 429);
+      }
 
       const res = await fetch(url, {
         method: 'GET',
@@ -61,18 +74,23 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
       });
 
       if (res.status === 429 || res.status === 402) {
-        const retryAfterHeader = res.headers.get('Retry-After');
-        const retryAfterSeconds = retryAfterHeader ? parseInt(retryAfterHeader, 10) : 3600;
-        const resetAt = new Date(Date.now() + retryAfterSeconds * 1000);
-        await usageTracker.lockProvider(this.providerId, resetAt, `IPO Alerts rate limit/quota reached (HTTP ${res.status}).`);
+        const resetAt = this.nextQuotaDay();
+        await usageTracker.lockProvider(this.providerId, resetAt, `IPO Alerts rate limit/quota reached (HTTP ${res.status}); no same-day retry.`);
         throw new ProviderQuotaExceededError(this.providerId, resetAt, `IPO Alerts rate limit reached (HTTP ${res.status})`, res.status);
       }
 
       if (!res.ok) {
+        await usageTracker.lockProvider(this.providerId, this.nextQuotaDay(), `IPO Alerts HTTP ${res.status}; no same-day retry.`);
         throw new Error(`IPO Alerts API returned HTTP ${res.status}`);
       }
 
-      const json = await res.json();
+      let json: Record<string, unknown>;
+      try {
+        json = await res.json() as Record<string, unknown>;
+      } catch (error) {
+        await usageTracker.lockProvider(this.providerId, this.nextQuotaDay(), 'IPO Alerts invalid JSON; no same-day retry.');
+        throw error;
+      }
       const list = Array.isArray(json.ipos)
         ? json.ipos
         : Array.isArray(json.data)
@@ -81,34 +99,35 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
         ? json
         : [];
 
-      const totalPages = typeof json.meta?.totalPages === 'number' ? json.meta.totalPages : 1;
+      const meta = json.meta && typeof json.meta === 'object' ? json.meta as Record<string, unknown> : {};
+      const totalPages = typeof meta.totalPages === 'number' ? meta.totalPages : 1;
 
       return { items: list as Record<string, unknown>[], totalPages };
     } catch (err) {
       if (err instanceof ProviderQuotaExceededError) throw err;
+      await usageTracker.lockProvider(this.providerId, this.nextQuotaDay(), 'IPO Alerts network failure; request deferred until the next IST quota day.');
       console.warn(`[ipo_alerts] Fetch error for page ${page}:`, err instanceof Error ? err.message : err);
-      return { items: [], totalPages: 0 };
+      throw err;
     }
   }
 
-  private fetchRawList(): Promise<Record<string, unknown>[]> {
-    if (this.rawList && this.rawList.expiresAt > Date.now()) {
-      return this.rawList.promise;
+  private fetchRawList(page = 1): Promise<Record<string, unknown>[]> {
+    const cached = this.rawPages.get(page);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.promise;
     }
 
-    const promise = this.loadRawList().catch((error) => {
-      this.rawList = undefined;
+    const promise = this.loadRawList(page).catch((error) => {
+      this.rawPages.delete(page);
       throw error;
     });
-    this.rawList = { expiresAt: Date.now() + 60_000, promise };
+    this.rawPages.set(page, { expiresAt: Date.now() + 60_000, promise });
     return promise;
   }
 
-  private async loadRawList(): Promise<Record<string, unknown>[]> {
-    const firstPage = await this.fetchPage(1);
-    const items = [...firstPage.items];
-    // Free tier permits only the first open-IPO result; never burn quota on pagination.
-    return items;
+  private async loadRawList(page: number): Promise<Record<string, unknown>[]> {
+    const result = await this.fetchPage(page);
+    return result.items;
   }
 
   private getSlug(item: Record<string, unknown>): string {
@@ -116,9 +135,9 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
     return String(item.slug || companyName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, ''));
   }
 
-  async fetchIpos(): Promise<NormalizedIpoPayload[]> {
+  async fetchIpos(page = 1): Promise<NormalizedIpoPayload[]> {
     try {
-      const allItems = await this.fetchRawList();
+      const allItems = await this.fetchRawList(page);
       const normalized: NormalizedIpoPayload[] = allItems.map((item: Record<string, unknown>) => {
         const companyName = String(
           item.name || item.company || item.company_name || item.display_name || ''
@@ -135,7 +154,7 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
         let priceBandMax: number | undefined = undefined;
 
         if (typeof item.priceRange === 'string') {
-          const parts = item.priceRange.split('-').map((p) => parseFloat(p.trim())).filter((n) => !isNaN(n));
+          const parts = item.priceRange.split(/[-–]/).map((p) => parseFinancialNumber(p)).filter((n): n is number => n !== undefined);
           if (parts.length === 2) {
             priceBandMin = parts[0];
             priceBandMax = parts[1];
@@ -144,19 +163,8 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
             priceBandMax = parts[0];
           }
         } else {
-          if (item.min_price != null && !isNaN(Number(item.min_price))) {
-            priceBandMin = Number(item.min_price);
-          } else if (item.price_min != null && !isNaN(Number(item.price_min))) {
-            priceBandMin = Number(item.price_min);
-          }
-
-          if (item.max_price != null && !isNaN(Number(item.max_price))) {
-            priceBandMax = Number(item.max_price);
-          } else if (item.price_max != null && !isNaN(Number(item.price_max))) {
-            priceBandMax = Number(item.price_max);
-          } else if (item.issue_price != null && !isNaN(Number(item.issue_price))) {
-            priceBandMax = Number(item.issue_price);
-          }
+          priceBandMin = parseFinancialNumber(item.min_price ?? item.price_min ?? item.priceBandMin);
+          priceBandMax = parseFinancialNumber(item.max_price ?? item.price_max ?? item.priceBandMax ?? item.issue_price);
         }
 
         const rawStatus = String(item.status || '').toUpperCase();
@@ -180,26 +188,18 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
             ? Number(item.lot_size)
             : undefined;
 
-        let issueSizeCrores: number | undefined = undefined;
-        if (typeof item.issueSize === 'string') {
-          const cleaned = item.issueSize.toLowerCase().replace(/cr|crore|crores/g, '').trim();
-          const parsed = parseFloat(cleaned);
-          if (!isNaN(parsed)) issueSizeCrores = parsed;
-        } else if (item.issue_size != null && !isNaN(Number(item.issue_size))) {
-          issueSizeCrores = Number(item.issue_size);
-        }
+        const issueSizeCrores = parseFinancialNumber(item.issueSize ?? item.issue_size ?? item.issue_size_cr ?? item.issueSizeCrores);
 
-        const minInvestment =
-          item.minAmount != null && !isNaN(Number(item.minAmount))
-            ? Number(item.minAmount)
-            : item.min_investment != null && !isNaN(Number(item.min_investment))
-            ? Number(item.min_investment)
-            : lotSize && priceBandMax
-            ? lotSize * priceBandMax
-            : undefined;
+        const minInvestment = parseFinancialNumber(item.minAmount ?? item.min_investment)
+          ?? (lotSize && priceBandMax ? lotSize * priceBandMax : undefined);
 
         const logoUrl = item.logo ? String(item.logo) : undefined;
-        const rhpUrl = item.prospectusUrl ? String(item.prospectusUrl) : item.rhp ? String(item.rhp) : undefined;
+        const officialWebsite = item.website || item.companyWebsite || item.company_website || item.official_website;
+        const documentUrl = item.prospectusUrl || item.prospectus_url || item.offerDocumentUrl || item.offer_document_url || item.rhpUrl || item.rhp_url || item.drhpUrl || item.drhp_url || item.rhp || item.drhp;
+        const documentString = typeof documentUrl === 'string' ? documentUrl : undefined;
+        const isDrhp = Boolean(documentString && /drhp/i.test(documentString));
+        const rhpUrl = isDrhp ? undefined : documentString;
+        const drhpUrl = isDrhp ? documentString : undefined;
         const description = item.about ? String(item.about) : undefined;
         const strengths = Array.isArray(item.strengths) ? (item.strengths as string[]) : undefined;
         const risks = Array.isArray(item.risks) ? (item.risks as string[]) : undefined;
@@ -239,7 +239,18 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
           lotSize,
           minInvestment,
           issueSizeCrores,
+          freshIssueCrores: parseFinancialNumber(item.freshIssue ?? item.fresh_issue ?? item.fresh_issue_size ?? item.fresh_issue_cr),
+          ofsCrores: parseFinancialNumber(item.ofs ?? item.ofs_amount ?? item.ofs_size ?? item.offer_for_sale ?? item.ofs_cr),
+          faceValue: parseFinancialNumber(item.faceValue ?? item.face_value),
+          listingExchange: typeof (item.listingExchange ?? item.listing_exchange ?? item.exchange) === 'string'
+            ? String(item.listingExchange ?? item.listing_exchange ?? item.exchange) : undefined,
+          registrar: typeof (item.registrarName ?? item.registrar_name ?? item.registrar) === 'string'
+            ? String(item.registrarName ?? item.registrar_name ?? item.registrar) : undefined,
+          registrarUrl: typeof (item.registrarUrl ?? item.registrar_url) === 'string'
+            ? String(item.registrarUrl ?? item.registrar_url) : undefined,
+          officialWebsite: typeof officialWebsite === 'string' ? officialWebsite : undefined,
           rhpUrl,
+          drhpUrl,
           logoUrl,
           description,
           strengths,
@@ -262,44 +273,48 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
     }
   }
 
-  async fetchGmpData(): Promise<NormalizedGmpPayload[]> {
-    return (await this.fetchRawList()).flatMap((item) => {
-      if (String(item.status).toLowerCase() === 'listed' || item.is_listed === true) return [];
-      const gmp = item.gmp as { lastUpdatedAt?: string; aggregations?: { median?: number } } | undefined;
-      const companySlug = this.getSlug(item);
-      const gmpAmount = gmp?.aggregations?.median;
-      if (!companySlug || typeof gmpAmount !== 'number' || !Number.isFinite(gmpAmount)) return [];
+  async fetchGmpData(): Promise<NormalizedGmpPayload[]> { return []; }
 
-      const band = String(item.priceRange ?? item.price_band ?? '').split(/[-–]/);
-      const cap = Number(item.priceBandMax ?? band.at(-1)?.replace(/[₹,]/g, ''));
-      return [{
-        companySlug,
-        gmpAmount,
-        gmpPercentage: cap > 0 ? gmpAmount / cap * 100 : 0,
-        estimatedListingPrice: cap > 0 ? cap + gmpAmount : undefined,
-        sourceTimestamp: gmp?.lastUpdatedAt ? new Date(gmp.lastUpdatedAt) : new Date(),
-        providerId: this.providerId,
-      }];
-    });
+  async fetchSubscriptionData(companySlug?: string): Promise<NormalizedSubscriptionPayload[]> {
+    const rows = await this.fetchSubscriptionPage(1);
+    return companySlug ? rows.filter((row) => row.companySlug === companySlug) : rows;
   }
 
-  async fetchSubscriptionData(): Promise<NormalizedSubscriptionPayload[]> {
-    return (await this.fetchRawList()).flatMap((item) => {
+  async fetchSubscriptionPage(page = 1): Promise<NormalizedSubscriptionPayload[]> {
+    return (await this.fetchRawList(page)).flatMap((item) => {
       const subscription = item.subscription as Record<string, unknown> | undefined;
       const categories = subscription?.categories && typeof subscription.categories === 'object' ? subscription.categories as Record<string, unknown> : {};
       const companySlug = this.getSlug(item);
-      const number = (...values: unknown[]) => { for (const value of values) { const n = Number(typeof value === 'string' ? value.replace(/,/g, '').replace(/x$/i, '') : value); if (Number.isFinite(n) && n >= 0) return n; } return undefined; };
-      const totalSubscription = number(subscription?.timesSubscribed, subscription?.total, subscription?.overall);
+      const number = (...values: unknown[]) => {
+        for (const value of values) {
+          if (value == null || (typeof value === 'string' && !value.trim())) continue;
+          const normalized = typeof value === 'string' ? value.replace(/,/g, '').replace(/x$/i, '').trim() : value;
+          if (typeof normalized === 'string' && /^(?:-|–|—|n\/a|na|unavailable|null)$/i.test(normalized)) continue;
+          const parsed = Number(normalized);
+          if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+        }
+        return undefined;
+      };
+      const qibSubscription = number(categories.qib, categories.QIB, subscription?.qib, subscription?.qibSubscription);
+      const niiSubscription = number(categories.nii, categories.NII, subscription?.nii, subscription?.niiSubscription);
+      const retailSubscription = number(categories.retail, categories.Retail, subscription?.retail, subscription?.retailSubscription);
+      const totalSubscription = number(subscription?.timesSubscribed, subscription?.total, subscription?.overall, subscription?.totalSubscription)
+        ?? (qibSubscription != null && niiSubscription != null && retailSubscription != null
+          ? qibSubscription + niiSubscription + retailSubscription
+          : undefined);
       if (!companySlug || totalSubscription === undefined) return [];
 
       return [{
         companySlug,
+        companyName: String(item.name || item.company || item.company_name || item.display_name || '').trim() || undefined,
+        symbol: String(item.symbol || item.ticker || '').trim() || undefined,
+        isin: String(item.isin || '').trim() || undefined,
         totalSubscription,
-        qibSubscription: number(categories.qib, categories.QIB, subscription?.qib),
-        niiSubscription: number(categories.nii, categories.NII, subscription?.nii),
+        qibSubscription,
+        niiSubscription,
         bNiiSubscription: number(categories.bnii, categories.BNII, subscription?.bnii),
         sNiiSubscription: number(categories.snii, categories.SNII, subscription?.snii),
-        retailSubscription: number(categories.retail, categories.Retail, subscription?.retail),
+        retailSubscription,
         employeeSubscription: number(categories.employee, subscription?.employee),
         shareholderSubscription: number(categories.shareholder, subscription?.shareholder),
         sharesOffered: number(subscription?.shares_offered, subscription?.sharesOffered),

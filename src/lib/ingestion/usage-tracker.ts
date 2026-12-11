@@ -1,6 +1,6 @@
 import { db, isDatabaseConfigured } from '@/db';
 import { ingestionLogs, dataSources } from '@/db/schema';
-import { gte, desc, eq } from 'drizzle-orm';
+import { gte, desc, eq, sql } from 'drizzle-orm';
 
 /**
  * ==============================================================================
@@ -10,10 +10,9 @@ import { gte, desc, eq } from 'drizzle-orm';
  * 1. Counts ONLY real external HTTP requests made to external data providers.
  * 2. Does NOT count database queries, user page loads, or cached responses.
  * 3. Daily Limits & Cadence:
- *    - IPO Guru: 10 requests/day (2 held for authenticated recovery), 1 request / minute
+ *    - IPO Guru: 10 requests/day, at least 65 seconds between requests
  *    - IPO Alerts: 25 requests/day, 6 requests/minute
- *    - Gemini: 7,000 requests/day, 150 requests/minute
- *    - Upstox: 100 requests / day (disabled unless ENABLE_UPSTOX=true)
+ *    - Gemini and Groq: at most one request per 65 seconds per provider
  * 4. Stored durably in Neon PostgreSQL via `ingestion_logs` table (no local filesystem dependency).
  * 5. Respects `X-RateLimit-Remaining`, `Retry-After`, and `429` status responses.
  * 6. Never exposes API keys.
@@ -41,42 +40,61 @@ export const PROVIDER_QUOTAS: Record<string, ProviderQuotaConfig> = {
   ipogmp247: {
     id: 'ipogmp247',
     name: 'IPOGMP247 Mainboard Basic Feed',
-    dailyLimit: 60,
-    dailyReserve: 10,
-    minIntervalSeconds: 30,
+    dailyLimit: 50,
+    minIntervalSeconds: 0,
+  },
+  indian_api: {
+    id: 'indian_api',
+    name: 'IndianAPI IPO Catalog',
+    dailyLimit: 16,
+    minIntervalSeconds: 0,
   },
   ipo_guru: {
     id: 'ipo_guru',
-    name: 'IPO Guru',
+    name: 'IPO Guru Rumors',
     dailyLimit: 10,
-    dailyReserve: 2,
+    // Ten bulk rumor refreshes use this key; catalog uses other providers.
+    dailyReserve: 0,
     requestsPerMinute: 1,
-    minIntervalSeconds: 60,
-  },
-  upstox: {
-    id: 'upstox',
-    name: 'Upstox Broker API (Opt-In)',
-    // Upstox publishes a request-per-second limit rather than a small daily IPO quota.
-    // Keep a generous safety ceiling so a provider bug cannot loop indefinitely.
-    dailyLimit: 5000,
-    requestsPerMinute: 3000,
-    minIntervalSeconds: 0,
+    minIntervalSeconds: 65,
   },
   gemini: {
     id: 'gemini',
     name: 'Gemini Company Research',
-    dailyLimit: 7000,
-    requestsPerMinute: 150,
-    minIntervalSeconds: 0,
+    dailyLimit: 65,
+    requestsPerMinute: 1,
+    minIntervalSeconds: 65,
   },
   groq: {
     id: 'groq',
-    name: 'Groq Company Research (two-key fallback)',
-    dailyLimit: 7000,
-    requestsPerMinute: 150,
-    minIntervalSeconds: 0,
+    name: 'Groq Company Research (single-key fallback)',
+    dailyLimit: 65,
+    requestsPerMinute: 1,
+    minIntervalSeconds: 65,
+  },
+  brandfetch: {
+    id: 'brandfetch',
+    name: 'Brandfetch Verified Logos',
+    dailyLimit: 20,
+    requestsPerMinute: 1,
+    minIntervalSeconds: 65,
+  },
+  cloudinary: {
+    id: 'cloudinary',
+    name: 'Cloudinary Logo Hosting',
+    dailyLimit: 20,
+    requestsPerMinute: 1,
+    minIntervalSeconds: 65,
   },
 };
+
+function createEmptyUsageCache(): Record<string, StoredProviderUsage> {
+  return Object.fromEntries(Object.keys(PROVIDER_QUOTAS).map((id) => [id, {
+    usedToday: 0,
+    lastRequestAt: null,
+    recentRequestTimestamps: [],
+  } satisfies StoredProviderUsage]));
+}
 
 export interface StoredProviderUsage {
   usedToday: number;
@@ -107,14 +125,7 @@ export interface ProviderUsageReport {
 
 class ApiUsageTracker {
   // Ephemeral in-memory store synchronized with Neon ingestion_logs
-  private inMemoryCache: Record<string, StoredProviderUsage> = {
-    ipo_guru: { usedToday: 0, lastRequestAt: null },
-    ipo_alerts: { usedToday: 0, lastRequestAt: null },
-    ipogmp247: { usedToday: 0, lastRequestAt: null },
-    upstox: { usedToday: 0, lastRequestAt: null },
-    gemini: { usedToday: 0, lastRequestAt: null, recentRequestTimestamps: [] },
-    groq: { usedToday: 0, lastRequestAt: null, recentRequestTimestamps: [] },
-  };
+  private inMemoryCache: Record<string, StoredProviderUsage> = createEmptyUsageCache();
 
   private lastSyncedDate: string = '';
   private disabledFeatures: Record<string, string> = {};
@@ -144,13 +155,7 @@ class ApiUsageTracker {
 
     // Initialize fresh counters for today
     if (this.lastSyncedDate !== today) {
-      this.inMemoryCache = {
-        ipo_guru: { usedToday: 0, lastRequestAt: null },
-        ipo_alerts: { usedToday: 0, lastRequestAt: null },
-        upstox: { usedToday: 0, lastRequestAt: null },
-        gemini: { usedToday: 0, lastRequestAt: null, recentRequestTimestamps: [] },
-        groq: { usedToday: 0, lastRequestAt: null, recentRequestTimestamps: [] },
-      };
+      this.inMemoryCache = createEmptyUsageCache();
       this.lastSyncedDate = today;
       this.disabledFeatures = {};
     }
@@ -167,16 +172,11 @@ class ApiUsageTracker {
         .where(gte(ingestionLogs.createdAt, todayStart))
         .orderBy(desc(ingestionLogs.createdAt));
 
-      const counts: Record<string, number> = { ipo_guru: 0, ipo_alerts: 0, upstox: 0, gemini: 0, groq: 0 };
-      const lastTimestamps: Record<string, string | null> = { ipo_guru: null, ipo_alerts: null, upstox: null, gemini: null, groq: null };
-      const timestampsByProvider: Record<string, number[]> = { ipo_guru: [], ipo_alerts: [], upstox: [], gemini: [], groq: [] };
-      const lockouts: Record<string, { isLocked: boolean; lockedUntil: string | null; lockoutReason: string | null }> = {
-        ipo_guru: { isLocked: false, lockedUntil: null, lockoutReason: null },
-        ipo_alerts: { isLocked: false, lockedUntil: null, lockoutReason: null },
-        upstox: { isLocked: false, lockedUntil: null, lockoutReason: null },
-        gemini: { isLocked: false, lockedUntil: null, lockoutReason: null },
-        groq: { isLocked: false, lockedUntil: null, lockoutReason: null },
-      };
+      const providerIds = Object.keys(PROVIDER_QUOTAS);
+      const counts = Object.fromEntries(providerIds.map((id) => [id, 0])) as Record<string, number>;
+      const lastTimestamps = Object.fromEntries(providerIds.map((id) => [id, null])) as Record<string, string | null>;
+      const timestampsByProvider = Object.fromEntries(providerIds.map((id) => [id, []])) as Record<string, number[]>;
+      const lockouts = Object.fromEntries(providerIds.map((id) => [id, { isLocked: false, lockedUntil: null, lockoutReason: null }])) as Record<string, { isLocked: boolean; lockedUntil: string | null; lockoutReason: string | null }>;
 
       for (const log of logs) {
         const details = log.details as Record<string, unknown> | null;
@@ -327,58 +327,105 @@ class ApiUsageTracker {
   }
 
   /**
-   * Record that a REAL external request was dispatched to a provider and persist to Neon
+   * Atomically reserve one outbound request in Neon. The advisory lock makes
+   * the daily circuit breaker safe when several scheduler invocations run at
+   * the same time (the old in-memory check allowed the 46-call Guru burst).
    */
-  public async recordRequest(
+  public async reserveRequest(
     providerId: string,
-    meta?: { status?: string; details?: Record<string, unknown> }
-  ): Promise<void> {
-    if (!this.inMemoryCache[providerId]) {
-      this.inMemoryCache[providerId] = {
-        usedToday: 0,
-        lastRequestAt: null,
-      };
-    }
-
-    const providerState = this.inMemoryCache[providerId];
-    providerState.usedToday += 1;
-    const nowIso = new Date().toISOString();
-    providerState.lastRequestAt = nowIso;
-    providerState.recentRequestTimestamps = [
-      ...(providerState.recentRequestTimestamps || []).filter((timestamp) => timestamp > Date.now() - 60_000),
-      Date.now(),
-    ];
-
+    meta?: { details?: Record<string, unknown> },
+    allowReserved = false
+  ): Promise<boolean> {
     const config = PROVIDER_QUOTAS[providerId];
-    if (config && providerState.usedToday >= config.dailyLimit) {
-      const tomorrow = this.getNextISTMidnight();
-      providerState.isLocked = true;
-      providerState.lockedUntil = tomorrow.toISOString();
-      providerState.lockoutReason = `Daily request quota of ${config.dailyLimit} requests exhausted.`;
-    }
+    if (!config) return false;
 
-    // Persist to Neon DB ingestion_logs if configured
-    if (isDatabaseConfigured()) {
-      try {
-        const dsRow = await db.query.dataSources.findFirst({
-          where: eq(dataSources.providerName, providerId),
-        });
-        await db.insert(ingestionLogs).values({
-          dataSourceId: dsRow?.id || null,
-          status: meta?.status || 'REQUEST_DISPATCHED',
-          recordsProcessed: 0,
-          details: {
-            providerId,
-            action: 'external_api_call',
-            usedToday: providerState.usedToday,
-            dailyLimit: config?.dailyLimit,
-            ...meta?.details,
-          },
-          createdAt: new Date(),
-        });
-      } catch (err) {
-        console.warn('Could not insert ingestionLog in Neon:', err instanceof Error ? err.message : err);
+    // Quota enforcement must survive Worker isolate changes. If Neon is not
+    // reachable/configured, fail closed instead of making an unmetered call.
+    if (!isDatabaseConfigured()) return false;
+
+    const todayStart = this.getTodayStartIST();
+    const now = new Date();
+    const details = {
+      providerId,
+      action: 'external_api_call',
+      endpoint: meta?.details?.endpoint,
+      reservation: 'atomic',
+      dailyLimit: config.dailyLimit,
+      ...meta?.details,
+    };
+
+    try {
+      const result = await db.execute(sql`
+        WITH locked AS (
+          SELECT pg_advisory_xact_lock(hashtext(${providerId}))
+        ), usage AS (
+          SELECT
+            COUNT(*)::int AS used,
+            MAX(l.created_at) AS last_request_at,
+            COUNT(*) FILTER (WHERE l.created_at >= ${new Date(now.getTime() - 60_000)})::int AS recent_minute
+          FROM ${ingestionLogs} l, locked
+          WHERE l.created_at >= ${todayStart}
+            AND l.details->>'providerId' = ${providerId}
+            AND l.details->>'action' = 'external_api_call'
+        ), inserted AS (
+          INSERT INTO ${ingestionLogs} (data_source_id, status, records_processed, details, created_at)
+          SELECT (
+            SELECT ds.id FROM ${dataSources} ds
+            WHERE ds.provider_name = ${providerId}
+            ORDER BY ds.created_at ASC
+            LIMIT 1
+          ), 'REQUEST_DISPATCHED', 0, ${JSON.stringify(details)}::jsonb, ${now}
+          FROM usage
+          WHERE usage.used < ${config.dailyLimit - (allowReserved ? 0 : (config.dailyReserve || 0))}
+            AND (usage.last_request_at IS NULL OR usage.last_request_at <= ${new Date(now.getTime() - config.minIntervalSeconds * 1000)})
+            AND usage.recent_minute < ${config.requestsPerMinute ?? 2147483647}
+          RETURNING id
+        )
+        SELECT usage.used AS used_before, usage.last_request_at, usage.recent_minute,
+          (SELECT COUNT(*)::int FROM inserted) AS reserved
+        FROM usage
+      `);
+      const row = (result.rows?.[0] ?? {}) as {
+        used_before?: number | string;
+        last_request_at?: Date | string | null;
+        recent_minute?: number | string;
+        reserved?: number | string;
+      };
+      const usedBefore = Number(row.used_before || 0);
+      const reserved = Number(row.reserved || 0);
+      if (reserved !== 1) {
+        const state = this.inMemoryCache[providerId] || { usedToday: usedBefore, lastRequestAt: null };
+        state.usedToday = Math.max(state.usedToday || 0, usedBefore);
+        state.lastRequestAt = row.last_request_at ? new Date(row.last_request_at).toISOString() : state.lastRequestAt;
+        if (usedBefore >= config.dailyLimit - (allowReserved ? 0 : (config.dailyReserve || 0))) {
+          state.isLocked = true;
+          state.lockedUntil = this.getNextISTMidnight().toISOString();
+          state.lockoutReason = `Daily request quota of ${config.dailyLimit} requests exhausted.`;
+        } else if (state.lastRequestAt && Date.now() - new Date(state.lastRequestAt).getTime() < config.minIntervalSeconds * 1000) {
+          state.isLocked = false;
+          state.lockedUntil = new Date(new Date(state.lastRequestAt).getTime() + config.minIntervalSeconds * 1000).toISOString();
+          state.lockoutReason = `Minimum spacing is ${config.minIntervalSeconds} seconds.`;
+        } else {
+          state.isLocked = false;
+          state.lockedUntil = new Date(Date.now() + 60_000).toISOString();
+          state.lockoutReason = `Rolling limit is ${config.requestsPerMinute} request(s) per minute.`;
+        }
+        this.inMemoryCache[providerId] = state;
+        return false;
       }
+
+      const state = this.inMemoryCache[providerId] || { usedToday: 0, lastRequestAt: null };
+      state.usedToday = usedBefore + 1;
+      state.lastRequestAt = now.toISOString();
+      state.recentRequestTimestamps = [
+        ...(state.recentRequestTimestamps || []).filter((timestamp) => timestamp > Date.now() - 60_000),
+        now.getTime(),
+      ];
+      this.inMemoryCache[providerId] = state;
+      return true;
+    } catch (err) {
+      console.warn('Atomic provider reservation failed:', err instanceof Error ? err.message : err);
+      return false;
     }
   }
 
@@ -464,7 +511,7 @@ class ApiUsageTracker {
       const isLocked = Boolean((state.isLocked && state.lockedUntil && new Date(state.lockedUntil).getTime() > Date.now()) || normalRequestsRemaining === 0);
 
       let isConfigured = false;
-      let isEnabled = true;
+      const isEnabled = true;
 
       if (id === 'ipo_guru') {
         isConfigured = Boolean(process.env.IPO_GURU_KEY || process.env.IPO_GURU_API_KEY);
@@ -472,13 +519,16 @@ class ApiUsageTracker {
         isConfigured = Boolean(process.env.IPO_ALERTS_KEY || process.env.IPO_ALERTS_API_KEY);
       } else if (id === 'ipogmp247') {
         isConfigured = Boolean(process.env.IPO_GMP_247 || process.env.IPOGMP247_API_KEY);
-      } else if (id === 'upstox') {
-        isEnabled = process.env.ENABLE_UPSTOX === 'true';
-        isConfigured = isEnabled && Boolean(process.env.UPSTOX_API_KEY);
+      } else if (id === 'indian_api') {
+        isConfigured = Boolean(process.env.INDIAN_API_KEY);
       } else if (id === 'gemini') {
         isConfigured = Boolean(process.env.GEMINI_API_KEY);
       } else if (id === 'groq') {
-        isConfigured = Boolean(process.env.GROQ_API_KEY || process.env.GROQ_API_KEY_FALLBACK);
+        isConfigured = Boolean(process.env.GROQ_API_KEY);
+      } else if (id === 'brandfetch') {
+        isConfigured = Boolean(process.env.BRANDFETCH_API_KEY);
+      } else if (id === 'cloudinary') {
+        isConfigured = Boolean(process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET);
       }
 
       result[id] = {
