@@ -1,7 +1,7 @@
 import crypto from 'crypto';
-import { and, asc, eq, isNotNull, lt, or, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, lt, lte, or, isNull } from 'drizzle-orm';
 import { db, isDatabaseConfigured } from '@/db';
-import { ipos } from '@/db/schema';
+import { ipoDates, ipos } from '@/db/schema';
 import { usageTracker } from './usage-tracker';
 
 type BrandFormat = { src?: unknown; format?: unknown };
@@ -139,33 +139,110 @@ export async function refreshNextIpoLogo() {
 
   const now = new Date();
   const retryBefore = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const abandonedBefore = new Date(now.getTime() - 20 * 60 * 1000);
+  const today = usageTracker.getTodayDateStr();
+  const activeOffering = or(
+    and(
+      isNotNull(ipoDates.offerStartDate),
+      lte(ipoDates.offerStartDate, today),
+      or(isNull(ipoDates.offerEndDate), gte(ipoDates.offerEndDate, today)),
+    ),
+    and(
+      isNotNull(ipoDates.offerEndDate),
+      lt(ipoDates.offerEndDate, today),
+      or(isNull(ipoDates.listingDate), gt(ipoDates.listingDate, today)),
+    ),
+  );
+  const eligibleAttempt = or(
+    isNull(ipos.logoAttemptedAt),
+    and(eq(ipos.logoStatus, 'error'), lt(ipos.logoAttemptedAt, retryBefore)),
+    and(eq(ipos.logoStatus, 'processing'), lt(ipos.logoAttemptedAt, abandonedBefore)),
+  );
+  const activeTarget = and(
+    eq(ipos.isArchived, false),
+    inArray(ipos.status, ['UPCOMING', 'OPEN', 'CLOSED']),
+    activeOffering,
+    or(isNull(ipoDates.listingDate), gt(ipoDates.listingDate, today)),
+    isNull(ipos.logoUrl),
+    isNotNull(ipos.officialWebsite),
+    eligibleAttempt,
+  );
   const [target] = await db.select({ id: ipos.id, slug: ipos.slug, officialWebsite: ipos.officialWebsite })
     .from(ipos)
-    .where(and(
-      eq(ipos.isArchived, false),
-      isNull(ipos.logoUrl),
-      isNotNull(ipos.officialWebsite),
-      or(isNull(ipos.logoAttemptedAt), and(eq(ipos.logoStatus, 'error'), lt(ipos.logoAttemptedAt, retryBefore))),
-    ))
+    .leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
+    .where(activeTarget)
     .orderBy(asc(ipos.logoAttemptedAt), asc(ipos.updatedAt))
     .limit(1);
   if (!target?.officialWebsite) return { status: 'empty', reason: 'no_verified_website_pending_logo' } as const;
 
   const domain = normalizeDomain(target.officialWebsite);
+  const siblings = await db.select({ id: ipos.id })
+    .from(ipos)
+    .leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
+    .where(and(
+      eq(ipos.isArchived, false),
+      eq(ipos.officialWebsite, target.officialWebsite),
+      inArray(ipos.status, ['UPCOMING', 'OPEN', 'CLOSED']),
+      activeOffering,
+      or(isNull(ipoDates.listingDate), gt(ipoDates.listingDate, today)),
+      isNull(ipos.logoUrl),
+    ));
+  const siblingIds = siblings.map((row) => row.id);
+  if (!siblingIds.length) return { status: 'empty', reason: 'no_active_logo_rows_pending' } as const;
+
+  // A duplicate provider row for the same issuer can reuse an already verified
+  // logo by exact official website, avoiding a second Brandfetch/Cloudinary call.
+  const [cached] = await db.select({
+    logoUrl: ipos.logoUrl,
+    logoSource: ipos.logoSource,
+    logoFetchedAt: ipos.logoFetchedAt,
+  }).from(ipos)
+    .where(and(
+      eq(ipos.isArchived, false),
+      eq(ipos.officialWebsite, target.officialWebsite),
+      isNotNull(ipos.logoUrl),
+    ))
+    .orderBy(desc(ipos.logoFetchedAt))
+    .limit(1);
+  if (cached?.logoUrl) {
+    await db.update(ipos).set({
+      logoUrl: cached.logoUrl,
+      logoSource: cached.logoSource || 'brandfetch-cloudinary',
+      logoFetchedAt: cached.logoFetchedAt || now,
+      logoAttemptedAt: now,
+      logoStatus: 'verified',
+    }).where(and(inArray(ipos.id, siblingIds), isNull(ipos.logoUrl)));
+    return { status: 'reused', slug: target.slug, domain } as const;
+  }
+
+  // Claim every active duplicate row sharing this exact, pre-verified website
+  // before calling providers. The guarded update prevents overlapping cron
+  // invocations from requesting the same issuer logo twice.
+  const claimed = await db.update(ipos).set({ logoStatus: 'processing', logoAttemptedAt: now })
+    .where(and(
+      inArray(ipos.id, siblingIds),
+      eq(ipos.isArchived, false),
+      isNull(ipos.logoUrl),
+      eligibleAttempt,
+    ))
+    .returning({ id: ipos.id });
+  const claimedIds = claimed.map((row) => row.id);
+  if (!claimedIds.length) return { status: 'skipped', reason: 'logo_claimed_by_another_worker' } as const;
+
   if (!domain) {
-    await db.update(ipos).set({ logoStatus: 'not_found', logoAttemptedAt: now }).where(eq(ipos.id, target.id));
+    await db.update(ipos).set({ logoStatus: 'not_found', logoAttemptedAt: now }).where(inArray(ipos.id, claimedIds));
     return { status: 'not_found', slug: target.slug } as const;
   }
 
   try {
     const sourceUrl = await lookupOfficialBrandLogo(domain);
     if (!sourceUrl) {
-      await db.update(ipos).set({ logoStatus: 'not_found', logoAttemptedAt: now }).where(eq(ipos.id, target.id));
+      await db.update(ipos).set({ logoStatus: 'not_found', logoAttemptedAt: now }).where(inArray(ipos.id, claimedIds));
       return { status: 'not_found', slug: target.slug, domain } as const;
     }
     const hostedUrl = await uploadLogoToCloudinary(sourceUrl, target.slug);
     if (!hostedUrl) {
-      await db.update(ipos).set({ logoStatus: 'error', logoAttemptedAt: now }).where(eq(ipos.id, target.id));
+      await db.update(ipos).set({ logoStatus: 'error', logoAttemptedAt: now }).where(inArray(ipos.id, claimedIds));
       return { status: 'error', slug: target.slug, reason: 'cloudinary_upload_failed' } as const;
     }
     await db.update(ipos).set({
@@ -174,10 +251,10 @@ export async function refreshNextIpoLogo() {
       logoFetchedAt: now,
       logoAttemptedAt: now,
       logoStatus: 'verified',
-    }).where(eq(ipos.id, target.id));
+    }).where(inArray(ipos.id, claimedIds));
     return { status: 'saved', slug: target.slug, domain } as const;
   } catch (error) {
-    await db.update(ipos).set({ logoStatus: 'error', logoAttemptedAt: now }).where(eq(ipos.id, target.id));
+    await db.update(ipos).set({ logoStatus: 'error', logoAttemptedAt: now }).where(inArray(ipos.id, claimedIds));
     return { status: 'error', slug: target.slug, reason: error instanceof Error ? error.message : 'logo_fetch_failed' } as const;
   }
 }
