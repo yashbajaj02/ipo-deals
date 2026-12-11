@@ -35,18 +35,17 @@ export function determineScheduledMode(event: ScheduledEvent): ScheduledEvaluati
 
   if (cron === 'test' || cron === 'cleanup') {
     mode = 'cleanup';
+  } else if (cron === '5,15,25,35,45,55 1-13 * * *') {
+    // Cloudflare cron fields are UTC. 01:05 UTC (06:35 IST) is the spare
+    // slot; the research run starts at 01:15 UTC (06:45 IST), then every 10m.
+    mode = utcHours === 1 && utcMinutes === 5 ? 'noop' : 'research';
   } else if (
+    cron === '15,25,35,45,55 1-13 * * *' ||
     cron === '15,25,35,45,55 1 * * *' ||
     cron === '5,15,25,35,45,55 2-13 * * *' ||
-    cron === '15,25,35,45,55 1-13 * * *' || // Previous schedule during rollout.
     cron === '15 1 * * *'
   ) {
     mode = 'research';
-  } else if (cron === '5,15,25,35,45,55 1-13 * * *') {
-    // One shared cron keeps the complete research cadence within Cloudflare's
-    // five-trigger free-plan account limit. 01:05 UTC is an intentional no-op;
-    // actual research starts at 01:15 UTC (06:45 IST).
-    mode = utcHours === 1 && utcMinutes === 5 ? 'noop' : 'research';
   } else if (cron === '30 0,2,4,6,8,10,12,14,16,18 * * *') {
     mode = 'gmp';
   } else if (cron === '30 4,6,8,10,12 * * *') {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { determineScheduledMode, type ScheduledEvent } from './schedule';
+import { determineScheduledMode, type ScheduledEvent } from './schedule.ts';
 
 test('Scheduler: exact 02:00 UTC triggers full mode', () => {
   const event: ScheduledEvent = {
@@ -168,6 +168,8 @@ test('Scheduler: consolidated research cron preserves IST cadence and ignores it
   const cron = '5,15,25,35,45,55 1-13 * * *';
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 1, 5) }).mode, 'noop');
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 1, 15) }).mode, 'research');
+  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 1, 25) }).mode, 'research');
+  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 13, 45) }).mode, 'research');
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 13, 55) }).mode, 'research');
 });
 
@@ -178,4 +180,33 @@ test('Scheduler: consolidated weekday market cron routes subscription, CMP, list
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 4, 45) }).mode, 'listing');
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 12, 0) }).mode, 'noop');
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 10, 45) }).mode, 'noop');
+});
+
+test('Scheduler: 10:35 and 10:45 IST research slots both map correctly', () => {
+  const cron = '5,15,25,35,45,55 1-13 * * *';
+  assert.equal(
+    determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 11, 5, 5) }).mode,
+    'research',
+  );
+  assert.equal(
+    determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 11, 5, 15) }).mode,
+    'research',
+  );
+});
+
+test('Scheduler: each configured production cron maps to its intended mode', () => {
+  const cases: Array<{ cron: string; time: number; mode: string }> = [
+    { cron: '0 1 * * *', time: Date.UTC(2026, 11, 11, 1, 0), mode: 'static' },
+    { cron: '5,15,25,35,45,55 1-13 * * *', time: Date.UTC(2026, 11, 11, 1, 5), mode: 'noop' },
+    { cron: '5,15,25,35,45,55 1-13 * * *', time: Date.UTC(2026, 11, 11, 1, 15), mode: 'research' },
+    { cron: '30 0,2,4,6,8,10,12,14,16,18 * * *', time: Date.UTC(2026, 11, 11, 0, 30), mode: 'gmp' },
+    { cron: '35 18 * * *', time: Date.UTC(2026, 11, 11, 18, 35), mode: 'lifecycle' },
+    { cron: '0,30,45 4,6,8,10,12 * * 1-5', time: Date.UTC(2026, 11, 11, 4, 30), mode: 'subscription' },
+    { cron: '0,30,45 4,6,8,10,12 * * 1-5', time: Date.UTC(2026, 11, 11, 4, 0), mode: 'cmp' },
+    { cron: '0,30,45 4,6,8,10,12 * * 1-5', time: Date.UTC(2026, 11, 11, 4, 45), mode: 'listing' },
+  ];
+
+  for (const { cron, time, mode } of cases) {
+    assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: time }).mode, mode, `${cron} at ${new Date(time).toISOString()}`);
+  }
 });

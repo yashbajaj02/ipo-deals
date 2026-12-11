@@ -6,6 +6,7 @@ import {
   ProviderQuotaExceededError,
 } from '../types';
 import { usageTracker } from '../usage-tracker';
+import { normalizeIpoAlertsSubscription } from '../subscription-normalizer';
 
 function parseFinancialNumber(value: unknown): number | undefined {
   if (typeof value !== 'string' && typeof value !== 'number') return undefined;
@@ -100,7 +101,12 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
         : [];
 
       const meta = json.meta && typeof json.meta === 'object' ? json.meta as Record<string, unknown> : {};
-      const totalPages = typeof meta.totalPages === 'number' ? meta.totalPages : 1;
+      const info = typeof meta.info === 'string' ? meta.info.trim() : '';
+      if (/provide a valid api key|valid api key is required|upgrade.*plan/i.test(info)) {
+        throw new Error(`IPO Alerts access restriction: ${info.slice(0, 200)}`);
+      }
+      const parsedTotalPages = Number(meta.totalPages);
+      const totalPages = Number.isInteger(parsedTotalPages) && parsedTotalPages > 0 ? parsedTotalPages : 1;
 
       return { items: list as Record<string, unknown>[], totalPages };
     } catch (err) {
@@ -177,7 +183,10 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
             ? 'CLOSED'
             : rawStatus === 'LISTED' || item.is_listed === true
             ? 'LISTED'
-            : 'UPCOMING';
+            // Every request is explicitly status=open. Some free-tier rows omit
+            // their status property, so defaulting them to UPCOMING caused the
+            // catalog upsert to undo the lifecycle stage.
+            : 'OPEN';
 
         const lotSize =
           item.minQty != null && Number(item.minQty) > 0
@@ -281,47 +290,8 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
   }
 
   async fetchSubscriptionPage(page = 1): Promise<NormalizedSubscriptionPayload[]> {
-    return (await this.fetchRawList(page)).flatMap((item) => {
-      const subscription = item.subscription as Record<string, unknown> | undefined;
-      const categories = subscription?.categories && typeof subscription.categories === 'object' ? subscription.categories as Record<string, unknown> : {};
-      const companySlug = this.getSlug(item);
-      const number = (...values: unknown[]) => {
-        for (const value of values) {
-          if (value == null || (typeof value === 'string' && !value.trim())) continue;
-          const normalized = typeof value === 'string' ? value.replace(/,/g, '').replace(/x$/i, '').trim() : value;
-          if (typeof normalized === 'string' && /^(?:-|–|—|n\/a|na|unavailable|null)$/i.test(normalized)) continue;
-          const parsed = Number(normalized);
-          if (Number.isFinite(parsed) && parsed >= 0) return parsed;
-        }
-        return undefined;
-      };
-      const qibSubscription = number(categories.qib, categories.QIB, subscription?.qib, subscription?.qibSubscription);
-      const niiSubscription = number(categories.nii, categories.NII, subscription?.nii, subscription?.niiSubscription);
-      const retailSubscription = number(categories.retail, categories.Retail, subscription?.retail, subscription?.retailSubscription);
-      const totalSubscription = number(subscription?.timesSubscribed, subscription?.total, subscription?.overall, subscription?.totalSubscription)
-        ?? (qibSubscription != null && niiSubscription != null && retailSubscription != null
-          ? qibSubscription + niiSubscription + retailSubscription
-          : undefined);
-      if (!companySlug || totalSubscription === undefined) return [];
-
-      return [{
-        companySlug,
-        companyName: String(item.name || item.company || item.company_name || item.display_name || '').trim() || undefined,
-        symbol: String(item.symbol || item.ticker || '').trim() || undefined,
-        isin: String(item.isin || '').trim() || undefined,
-        totalSubscription,
-        qibSubscription,
-        niiSubscription,
-        bNiiSubscription: number(categories.bnii, categories.BNII, subscription?.bnii),
-        sNiiSubscription: number(categories.snii, categories.SNII, subscription?.snii),
-        retailSubscription,
-        employeeSubscription: number(categories.employee, subscription?.employee),
-        shareholderSubscription: number(categories.shareholder, subscription?.shareholder),
-        sharesOffered: number(subscription?.shares_offered, subscription?.sharesOffered),
-        sharesBid: number(subscription?.shares_bid, subscription?.sharesBid),
-        snapshotTimestamp: subscription?.updatedAt ? new Date(String(subscription.updatedAt)) : new Date(),
-        providerId: this.providerId,
-      }];
-    });
+    return (await this.fetchRawList(page))
+      .map((item) => normalizeIpoAlertsSubscription(item, this.providerId))
+      .filter((item): item is NormalizedSubscriptionPayload => item !== null);
   }
 }

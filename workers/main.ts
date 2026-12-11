@@ -50,10 +50,6 @@ export async function handleScheduledEvent(
 
   console.log(`[Worker Scheduled] Received cron trigger "${cron}" scheduled for ${utcTimeFormatted}, mapped execution mode to: "${mode}"`);
 
-  if (mode === 'noop') {
-    return new Response(null, { status: 204 });
-  }
-
   const cronSecret = env.CRON_SECRET || (typeof process !== 'undefined' ? process.env?.CRON_SECRET : '') || '';
 
   const internalUrl = 'http://localhost/api/ingest/trigger';
@@ -65,7 +61,12 @@ export async function handleScheduledEvent(
       'x-cron-source': 'cloudflare-worker-scheduled',
       'x-cron-trigger': cron,
     },
-    body: JSON.stringify({ mode, source: 'cloudflare-scheduled' }),
+    body: JSON.stringify({
+      mode,
+      source: 'cloudflare-scheduled',
+      scheduledCron: cron,
+      scheduledTime: event.scheduledTime,
+    }),
   });
 
   return (openNextHandler as { fetch: (req: Request, env: unknown, ctx: ExecutionContext) => Promise<Response> }).fetch(
@@ -75,26 +76,27 @@ export async function handleScheduledEvent(
   );
 }
 
-const workerHandler = {
-  async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
-    return (openNextHandler as { fetch: (req: Request, env: unknown, ctx: ExecutionContext) => Promise<Response> }).fetch(
-      request,
-      env,
-      ctx
-    );
-  },
+async function fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
+  return (openNextHandler as { fetch: (req: Request, env: unknown, ctx: ExecutionContext) => Promise<Response> }).fetch(
+    request,
+    env,
+    ctx
+  );
+}
 
-  async scheduled(event: ScheduledEvent, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(
-      handleScheduledEvent(event, env, ctx).then((response) => {
-        if (!response.ok) {
-          console.error(`[Worker Scheduled] ${event.cron} failed with HTTP ${response.status}`);
-        }
-      }).catch((err) => {
-        console.error('[Worker Scheduled Error]:', err);
-      })
-    );
-  },
-};
+/** Cloudflare calls this export for every configured cron event. */
+export async function scheduled(event: ScheduledEvent, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
+  ctx.waitUntil(
+    handleScheduledEvent(event, env, ctx).then((response) => {
+      if (!response.ok && response.status !== 204) {
+        console.error(`[Worker Scheduled] ${event.cron} failed with HTTP ${response.status}`);
+      }
+    }).catch((err) => {
+      console.error('[Worker Scheduled Error]:', err);
+    })
+  );
+}
+
+const workerHandler = { fetch, scheduled };
 
 export default workerHandler;

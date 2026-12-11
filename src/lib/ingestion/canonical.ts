@@ -24,7 +24,14 @@ export function isCanonicalIpo(value: Pick<NormalizedIpoPayload, 'isin' | 'symbo
   const isin = String(value.isin ?? '').trim();
   const symbol = String(value.symbol ?? '').trim().toUpperCase();
   const hasIsin = /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(isin);
-  const hasSymbol = symbol.length >= 2 && !['UNKNOWN', 'TBD', 'N/A', 'NA'].includes(symbol);
+  // Several seed/provider rows used values such as TEMPORAVEL or ZEPTEMP as
+  // if they were exchange tickers. Those are placeholders, not canonical
+  // identifiers; publishing them caused speculative IPO cards and needless
+  // AI research runs. Require the symbol to be a real-looking non-placeholder
+  // value unless the row has a valid ISIN.
+  const hasSymbol = symbol.length >= 2 &&
+    !['UNKNOWN', 'TBD', 'N/A', 'NA'].includes(symbol) &&
+    !symbol.includes('TEMP');
   return (hasIsin || hasSymbol) && (value.category === 'MAINBOARD' || value.category === 'SME');
 }
 
@@ -32,8 +39,28 @@ export function isOfficialExchangeUrl(value?: string | null) {
   return Boolean(value && /(?:^|\.)((?:nseindia\.(?:com|in))|(?:bseindia\.(?:com|in))|sebi\.gov\.in)(?::\d+)?(?:\/|$)/i.test(value.replace(/^https?:\/\//i, '').toLowerCase()));
 }
 
-export function isOfficialDocumentPayload(item: Pick<NormalizedIpoPayload, 'drhpUrl' | 'rhpUrl'>) {
-  return isOfficialExchangeUrl(item.rhpUrl) || isOfficialExchangeUrl(item.drhpUrl);
+function normalizedHost(value?: string | null): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value.startsWith('http') ? value : `https://${value}`);
+    return url.hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return null;
+  }
+}
+
+export function isOfficialDocumentPayload(item: Pick<NormalizedIpoPayload, 'drhpUrl' | 'rhpUrl' | 'officialWebsite'>) {
+  if (isOfficialExchangeUrl(item.rhpUrl) || isOfficialExchangeUrl(item.drhpUrl)) return true;
+
+  // Issuer-hosted prospectuses are official too. Accept only a document URL
+  // whose host exactly matches the explicit company website in the same IPO
+  // payload (or is a subdomain of it); do not trust guessed third-party hosts.
+  const websiteHost = normalizedHost(item.officialWebsite);
+  if (!websiteHost) return false;
+  return [item.rhpUrl, item.drhpUrl].some((documentUrl) => {
+    const documentHost = normalizedHost(documentUrl);
+    return Boolean(documentHost && (documentHost === websiteHost || documentHost.endsWith(`.${websiteHost}`)));
+  });
 }
 
 export function stageFingerprint(item: Pick<NormalizedIpoPayload, 'companyName' | 'symbol' | 'isin' | 'slug'>) {

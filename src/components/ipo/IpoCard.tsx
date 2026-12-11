@@ -127,7 +127,9 @@ export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps
     if (ipo.subscription?.total != null && !isNaN(ipo.subscription.total) && ipo.subscription.total >= 0) {
       return `${ipo.subscription.total}x`;
     }
-    return '—';
+    if (ipo.status === 'UPCOMING') return 'Not open';
+    if (ipo.status === 'OPEN') return 'Awaiting feed';
+    return 'Not reported';
   };
 
   // Lot Size

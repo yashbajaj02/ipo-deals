@@ -72,6 +72,13 @@ export const PROVIDER_QUOTAS: Record<string, ProviderQuotaConfig> = {
     requestsPerMinute: 1,
     minIntervalSeconds: 65,
   },
+  tavily: {
+    id: 'tavily',
+    name: 'Tavily Live Company Search',
+    dailyLimit: 20,
+    requestsPerMinute: 1,
+    minIntervalSeconds: 65,
+  },
   brandfetch: {
     id: 'brandfetch',
     name: 'Brandfetch Verified Logos',
@@ -356,7 +363,7 @@ class ApiUsageTracker {
 
     try {
       const result = await db.execute(sql`
-        WITH locked AS (
+        WITH locked AS MATERIALIZED (
           SELECT pg_advisory_xact_lock(hashtext(${providerId}))
         ), usage AS (
           SELECT
@@ -367,6 +374,12 @@ class ApiUsageTracker {
           WHERE l.created_at >= ${todayStart}
             AND l.details->>'providerId' = ${providerId}
             AND l.details->>'action' = 'external_api_call'
+        ), active_lockout AS (
+          SELECT MAX(NULLIF(l.details->>'lockedUntil', '')::timestamptz) AS locked_until
+          FROM ${ingestionLogs} l, locked
+          WHERE l.details->>'providerId' = ${providerId}
+            AND l.status = 'RATE_LIMITED'
+            AND NULLIF(l.details->>'lockedUntil', '')::timestamptz > ${now}
         ), inserted AS (
           INSERT INTO ${ingestionLogs} (data_source_id, status, records_processed, details, created_at)
           SELECT (
@@ -375,20 +388,23 @@ class ApiUsageTracker {
             ORDER BY ds.created_at ASC
             LIMIT 1
           ), 'REQUEST_DISPATCHED', 0, ${JSON.stringify(details)}::jsonb, ${now}
-          FROM usage
+          FROM usage CROSS JOIN active_lockout
           WHERE usage.used < ${config.dailyLimit - (allowReserved ? 0 : (config.dailyReserve || 0))}
             AND (usage.last_request_at IS NULL OR usage.last_request_at <= ${new Date(now.getTime() - config.minIntervalSeconds * 1000)})
             AND usage.recent_minute < ${config.requestsPerMinute ?? 2147483647}
+            AND active_lockout.locked_until IS NULL
           RETURNING id
         )
         SELECT usage.used AS used_before, usage.last_request_at, usage.recent_minute,
+          active_lockout.locked_until,
           (SELECT COUNT(*)::int FROM inserted) AS reserved
-        FROM usage
+        FROM usage CROSS JOIN active_lockout
       `);
       const row = (result.rows?.[0] ?? {}) as {
         used_before?: number | string;
         last_request_at?: Date | string | null;
         recent_minute?: number | string;
+        locked_until?: Date | string | null;
         reserved?: number | string;
       };
       const usedBefore = Number(row.used_before || 0);
@@ -397,7 +413,11 @@ class ApiUsageTracker {
         const state = this.inMemoryCache[providerId] || { usedToday: usedBefore, lastRequestAt: null };
         state.usedToday = Math.max(state.usedToday || 0, usedBefore);
         state.lastRequestAt = row.last_request_at ? new Date(row.last_request_at).toISOString() : state.lastRequestAt;
-        if (usedBefore >= config.dailyLimit - (allowReserved ? 0 : (config.dailyReserve || 0))) {
+        if (row.locked_until) {
+          state.isLocked = true;
+          state.lockedUntil = new Date(row.locked_until).toISOString();
+          state.lockoutReason = 'Provider is locked after a previous provider error.';
+        } else if (usedBefore >= config.dailyLimit - (allowReserved ? 0 : (config.dailyReserve || 0))) {
           state.isLocked = true;
           state.lockedUntil = this.getNextISTMidnight().toISOString();
           state.lockoutReason = `Daily request quota of ${config.dailyLimit} requests exhausted.`;

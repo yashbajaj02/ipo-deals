@@ -642,7 +642,11 @@ export default function IpoDetailPage({ params }: PageProps) {
               </div>
             ) : (
               <p className="text-xs text-slate-500 dark:text-slate-400 py-6 text-center">
-                Subscription bidding numbers not yet available for this offering.
+                {currentIpo.status === 'UPCOMING'
+                  ? 'Bidding has not opened yet. Subscription figures will appear after a provider publishes them.'
+                  : currentIpo.status === 'OPEN'
+                  ? 'No subscription snapshot is stored yet. Figures will appear when a provider reports them.'
+                  : 'No subscription snapshot was captured while this offering was open.'}
               </p>
             )}
           </div>
@@ -655,34 +659,32 @@ export default function IpoDetailPage({ params }: PageProps) {
           <div className="bg-white dark:bg-[#161f30] p-4 rounded-2xl border border-slate-200/90 dark:border-white/[0.08] shadow-xs space-y-3">
             <h3 className="font-bold text-sm text-slate-900 dark:text-white flex items-center gap-1.5">
               <Calendar className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-              <span>Official Offering Timeline</span>
+              <span>Offering Timeline</span>
             </h3>
 
             <div className="space-y-2 text-xs">
-              <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                <span className="text-slate-600 dark:text-slate-400 font-medium">Open Date</span>
-                <strong className="font-numeric text-slate-900 dark:text-white">{formatDisplayDate(currentIpo.dates?.offerStartDate)}</strong>
-              </div>
-
-              <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                <span className="text-slate-600 dark:text-slate-400 font-medium">Close Date</span>
-                <strong className="font-numeric text-slate-900 dark:text-white">{formatDisplayDate(currentIpo.dates?.offerEndDate)}</strong>
-              </div>
-
-              <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                <span className="text-slate-600 dark:text-slate-400 font-medium">Allotment Date</span>
-                <strong className="font-numeric text-slate-900 dark:text-white">{formatDisplayDate(currentIpo.dates?.allotmentDate)}</strong>
-              </div>
-
-              <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                <span className="text-slate-600 dark:text-slate-400 font-medium">Refund Date</span>
-                <strong className="font-numeric text-slate-900 dark:text-white">{formatDisplayDate(currentIpo.dates?.refundDate || currentIpo.dates?.unblockingDate)}</strong>
-              </div>
-
-              <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                <span className="text-slate-600 dark:text-slate-400 font-medium">Listing Date</span>
-                <strong className="font-numeric text-slate-900 dark:text-white">{formatDisplayDate(currentIpo.dates?.listingDate)}</strong>
-              </div>
+              {([
+                ['offerStartDate', 'Open Date', currentIpo.dates?.offerStartDate],
+                ['offerEndDate', 'Close Date', currentIpo.dates?.offerEndDate],
+                ['allotmentDate', 'Allotment Date', currentIpo.dates?.allotmentDate],
+                ['refundDate', 'Refund Date', currentIpo.dates?.refundDate || currentIpo.dates?.unblockingDate],
+                ['listingDate', 'Listing Date', currentIpo.dates?.listingDate],
+              ] as const).map(([field, label, dateValue]) => {
+                const source = currentIpo.sourceMetadata?.fields?.[field];
+                return (
+                  <div key={field} className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
+                    <span className="text-slate-600 dark:text-slate-400 font-medium">{label}</span>
+                    <span className="text-right">
+                      <strong className="font-numeric text-slate-900 dark:text-white">{formatDisplayDate(dateValue)}</strong>
+                      {source?.indicative && (
+                        <span className="ml-2 text-[10px] text-amber-700 dark:text-amber-300">
+                          Indicative · <a href={source.source} target="_blank" rel="noopener noreferrer" className="underline">{source.provider}</a>
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

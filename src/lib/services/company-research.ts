@@ -3,7 +3,14 @@ import { db, isDatabaseConfigured } from '@/db';
 import { ipos } from '@/db/schema';
 import { isCanonicalIpo } from '@/lib/ingestion/canonical';
 import { readResearchSummary } from '@/lib/data/research-summary';
-import { generateGeminiAbout } from './gemini-enrichment';
+import { generateGeminiAbout, RESEARCH_PIPELINE_VERSION } from './gemini-enrichment';
+
+function istDay(value: Date | null | undefined): string | null {
+  if (!value || Number.isNaN(value.getTime())) return null;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(value);
+}
 
 /**
  * Process at most one canonical IPO per invocation. The Worker calls this in
@@ -12,7 +19,7 @@ import { generateGeminiAbout } from './gemini-enrichment';
  */
 export async function refreshCompanyResearch(options?: { slug?: string }) {
   const result = { generated: 0, cached: 0, insufficient: 0, failed: 0, deferred: 0, error: '', errors: [] as string[] };
-  if (!isDatabaseConfigured() || !(process.env.GEMINI_API_KEY || process.env.GROQ_API_KEY)) {
+  if (!isDatabaseConfigured() || !(process.env.GEMINI_API_KEY || process.env.GROQ_API_KEY || process.env.TAVILY_API_KEY)) {
     result.error = 'Database or a research provider key is unconfigured';
     return result;
   }
@@ -20,7 +27,14 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
   const rows = await db.select({
     id: ipos.id,
     aiDescription: ipos.aiDescription,
+    aiGeneratedAt: ipos.aiGeneratedAt,
+    aiModelVersion: ipos.aiModelVersion,
     slug: ipos.slug,
+    // isCanonicalIpo needs stable exchange identifiers. Leaving these out of
+    // the projection filtered every row out, so scheduled research silently
+    // returned zero candidates and never reached Gemini or Groq.
+    symbol: ipos.symbol,
+    isin: ipos.isin,
     companyName: ipos.companyName,
     category: ipos.category,
     description: ipos.description,
@@ -45,10 +59,18 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
 
   // Include source-less JSON research written by older worker revisions. A
   // summary with at least one validated HTTPS source is permanently cached.
-  const missing = rows.filter((row) =>
-    isCanonicalIpo(row) && (!options?.slug || row.slug === options.slug) &&
-    !readResearchSummary(row.aiDescription).sources?.length,
-  );
+  const today = istDay(new Date());
+  const missing = rows.filter((row) => {
+    const needsOverview = !readResearchSummary(row.aiDescription).sources?.length;
+    const needsVerifiedOffer = Boolean(row.rhpUrl || row.drhpUrl) &&
+      [row.faceValue, row.freshIssueCrores, row.ofsCrores, row.listingExchange, row.registrar]
+        .some((value) => value == null || value === '');
+    return isCanonicalIpo(row) && (!options?.slug || row.slug === options.slug) &&
+    (needsOverview || (needsVerifiedOffer && row.aiModelVersion !== RESEARCH_PIPELINE_VERSION)) &&
+    // A failed/insufficient attempt has its timestamp saved. Don't cycle back
+    // to that same issuer every 10-minute slot; retry it on the next IST day.
+    istDay(row.aiGeneratedAt) !== today;
+  });
   if (options?.slug && !rows.some((row) => row.slug === options.slug)) {
     result.error = `IPO slug not found or already has source-backed research: ${options.slug}`;
     return result;

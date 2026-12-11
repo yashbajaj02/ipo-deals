@@ -16,6 +16,7 @@ import { and, eq, gte, lte, or } from 'drizzle-orm';
 import { cleanupExpiredIpoData } from '@/lib/data/retention';
 import { getDaysPriorIST, getISTDateString } from '@/lib/data/ipos';
 import { saveMarketQuoteSnapshot } from '@/lib/data/market-quote-snapshot';
+import { isSubscriptionOfferOpen } from './offer-window';
 
 export interface QuotaLockoutInfo {
   providerId: string;
@@ -28,6 +29,7 @@ export interface IngestionOptions {
   mode?: 'full' | 'static' | 'dynamic' | 'cleanup' | 'gmp' | 'subscription' | 'cmp' | 'listing';
   resetQuotaBeforeRun?: boolean;
   useReservedQuota?: boolean;
+  page?: number;
 }
 
 /**
@@ -280,14 +282,37 @@ export class FallbackProviderService {
     const shouldRunAlerts = mode === 'subscription';
     if (shouldRunAlerts && this.ipoAlerts.isConfigured() && usageTracker.hasQuota(this.ipoAlerts.providerId, options?.useReservedQuota === true)) {
       try {
-        const openRows = await db.select({ id: ipos.id }).from(ipos)
-          .where(and(eq(ipos.status, 'OPEN'), eq(ipos.isArchived, false)));
+        const asOfDate = getISTDateString(fetchedAt);
+        // The read layer treats the offer window as authoritative. Include
+        // CLOSED provider rows when their close date is today: the UI still
+        // correctly displays them as OPEN through the inclusive close date.
+        const offerCandidates = await db.select({
+          id: ipos.id,
+          status: ipos.status,
+          offerStartDate: ipoDates.offerStartDate,
+          offerEndDate: ipoDates.offerEndDate,
+        }).from(ipos)
+          .leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
+          .where(and(eq(ipos.isArchived, false), or(eq(ipos.status, 'OPEN'), eq(ipos.status, 'CLOSED'))));
+        const openRows = offerCandidates.filter((row) =>
+          isSubscriptionOfferOpen(row.status, row.offerStartDate, row.offerEndDate, asOfDate)
+        );
         const istHour = Number(new Intl.DateTimeFormat('en-GB', {
           timeZone: 'Asia/Kolkata', hour: '2-digit', hour12: false,
         }).format(fetchedAt));
-        const page = Math.min(5, Math.max(1, Math.floor((istHour - 10) / 2) + 1));
-        if (!openRows.length || page > openRows.length) {
-          detailsMap.ipoAlerts = { status: 'skipped', reason: 'No IPO Alerts page scheduled for this open-IPO count', page };
+        const scheduledSlotsPerDay = 5; // 10:00, 12:00, 14:00, 16:00, 18:00 IST
+        const slotIndex = Math.min(scheduledSlotsPerDay - 1, Math.max(0, Math.floor((istHour - 10) / 2)));
+        const [year, month, day] = getISTDateString(fetchedAt).split('-').map(Number);
+        const dayOrdinal = Math.floor(Date.UTC(year, month - 1, day) / 86_400_000);
+        // The free Alerts plan returns one IPO per page. Rotate the five daily
+        // refreshes through the entire current open catalog instead of polling
+        // the same first five pages forever. Admin backfills may pass a page.
+        const requestedPage = Number.isInteger(options?.page) && Number(options?.page) > 0
+          ? Number(options?.page)
+          : ((dayOrdinal * scheduledSlotsPerDay + slotIndex) % Math.max(1, openRows.length)) + 1;
+        const page = Math.min(Math.max(1, requestedPage), Math.max(1, openRows.length));
+        if (!openRows.length) {
+          detailsMap.ipoAlerts = { status: 'skipped', reason: 'No open IPOs in Neon', page };
         } else {
           // The free IPO Alerts tier yields one IPO per page. This schedule
           // rotates pages 1–5, within the provider's 25-call daily cap.
@@ -347,7 +372,7 @@ export class FallbackProviderService {
           error: err instanceof Error ? err.message : String(err),
         };
       }
-    } else {
+    } else if (shouldRunAlerts) {
       const reason = !shouldRunAlerts
         ? 'Skipped outside the subscription schedule'
         : !this.ipoAlerts.isConfigured()

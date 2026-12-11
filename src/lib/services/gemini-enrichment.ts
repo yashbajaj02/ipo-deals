@@ -5,9 +5,9 @@ import { eq } from 'drizzle-orm';
 import { issueResearchFields, readIssueResearch, readResearchSummary, type ResearchSource } from '@/lib/data/research-summary';
 import { usageTracker } from '@/lib/ingestion/usage-tracker';
 
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
-const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
-const RESEARCH_PIPELINE_VERSION = `gemini>${GROQ_MODEL}>v3`;
+const GEMINI_MODEL = 'gemini-2.5-flash';
+const GROQ_MODEL = 'compound-beta';
+export const RESEARCH_PIPELINE_VERSION = `${GEMINI_MODEL}>${GROQ_MODEL}>tavily-live-v5`;
 let groqKeyCooldownUntil = 0;
 
 function nextIstanbulQuotaReset(): Date {
@@ -189,6 +189,36 @@ function getISTDay(date: Date): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
 }
 
+async function getSafeProviderError(response: Response): Promise<string> {
+  try {
+    const body = await response.clone().text();
+    let payload: Record<string, unknown> | null = null;
+    try { payload = JSON.parse(body) as Record<string, unknown>; } catch { /* Provider may return plain text. */ }
+    const nestedError = payload?.error;
+    const candidates = [
+      typeof nestedError === 'string' ? nestedError : null,
+      nestedError && typeof nestedError === 'object' && 'message' in nestedError ? (nestedError as { message?: unknown }).message : null,
+      nestedError && typeof nestedError === 'object' && 'detail' in nestedError ? (nestedError as { detail?: unknown }).detail : null,
+      nestedError && typeof nestedError === 'object' && 'code' in nestedError ? (nestedError as { code?: unknown }).code : null,
+      payload?.message,
+      payload?.detail,
+      payload?.error_description,
+      payload?.reason,
+      !payload ? body : null,
+    ];
+    const message = candidates.find((value): value is string => typeof value === 'string' && value.trim().length > 0)
+      || (payload ? JSON.stringify(payload) : '');
+    return message
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/(?:AIza|gsk_)[A-Za-z0-9_-]{10,}/g, '[redacted]')
+      .replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+      .replace(/(api[_-]?key|authorization|token)(["']?\s*[:=]\s*["']?)[^"'\s,}]+/gi, '$1$2[redacted]')
+      .slice(0, 240);
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Validate Gemini generated output text against strict compliance and source grounding rules.
  */
@@ -281,22 +311,24 @@ async function requestGroqFallback(
         signal: AbortSignal.timeout(45_000),
         body: JSON.stringify({
           model: GROQ_MODEL,
+          // Match Groq's documented browser-search request shape. Keep the
+          // search grounded and low effort; the response is parsed locally.
           temperature: 0.2,
-          max_completion_tokens: 1024,
-          reasoning_effort: 'low',
-          tool_choice: 'required',
-          tools: [{ type: 'browser_search' }],
+          max_completion_tokens: 2048,
+          stream: false,
+          compound_custom: { tools: { enabled_tools: ['web_search', 'visit_website'] } },
           messages: [
             { role: 'user', content: `Do one targeted web search for the exact issuer ${companyName}. Inspect at most one official offer document and one official issuer profile, then stop; do not repeat searches. Use the supplied IPO name and available issue particulars only to identify the issuer. Return a concise 3–4 sentence company and sector overview in JSON only: {"text":"...","issue":{"field":{"value":"...","approximate":true}},"sources":[{"title":"...","url":"https://..."}],"rhpUrl":"...","drhpUrl":"..."}. Missing fields: ${missing.filter((field) => field !== 'text').join(', ')}. Include only exact URLs actually returned by browser search; do not invent sources or facts. Omit unknowns.` },
           ],
         }),
       });
       if (!response.ok) {
-        lastError = `Groq HTTP ${response.status}`;
-        console.warn(`[Groq Enrichment] Key ${index + 1} returned HTTP ${response.status}`);
+        const detail = await getSafeProviderError(response);
+        lastError = `Groq HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
+        console.warn(`[Groq Enrichment] Key ${index + 1} returned ${lastError}`);
         const resetAt = nextIstanbulQuotaReset();
         groqKeyCooldownUntil = resetAt.getTime();
-        await usageTracker.lockProvider('groq', resetAt, `Groq HTTP ${response.status}; retry deferred to next IST day.`);
+        await usageTracker.lockProvider('groq', resetAt, `${lastError}; retry deferred to next IST day.`);
         break;
       }
       const payload = await response.json();
@@ -356,10 +388,42 @@ async function requestGroqFallback(
     : keys.length ? { sources: [], model: GROQ_MODEL, keyIndex: keys.length, error: lastError } : null;
 }
 
-/**
- * Server-only research chain: Gemini first, then the single Groq key to fill gaps.
- * Only source-backed Gemini results are treated as verified; Groq additions are marked approximate.
- */
+async function requestTavilySearch(companyName: string): Promise<{ text?: string; sources: ResearchSource[]; error?: string }> {
+  const key = process.env.TAVILY_API_KEY?.trim();
+  if (!key) return { sources: [] };
+  if (!await usageTracker.reserveRequest('tavily', { details: { endpoint: 'search', searchDepth: 'basic' } })) {
+    return { sources: [], error: 'Tavily Neon quota or pacing gate is active' };
+  }
+  try {
+    const response = await fetch('https://api.tavily.com/search', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(30_000),
+      body: JSON.stringify({
+        query: `\"${companyName}\" IPO official company business prospectus`,
+        search_depth: 'basic',
+        max_results: 5,
+        include_answer: true,
+      }),
+    });
+    if (!response.ok) {
+      const detail = await getSafeProviderError(response);
+      const error = `Tavily HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
+      if (response.status === 429 || response.status === 402) {
+        await usageTracker.lockProvider('tavily', nextIstanbulQuotaReset(), error);
+      }
+      return { sources: [], error };
+    }
+    const payload = await response.json() as { answer?: string; results?: Array<{ title?: string; url?: string }> };
+    const sources = readModelSources(payload.results ?? []);
+    const text = typeof payload.answer === 'string' ? payload.answer.trim() : '';
+    return { text: sources.length ? text : undefined, sources };
+  } catch (error) {
+    return { sources: [], error: error instanceof Error ? error.message : 'Tavily request failed' };
+  }
+}
+
+/** Server-only research chain: grounded Gemini, web-search-enabled Groq, then Tavily search. */
 export async function generateGeminiAbout(
   ipoId: string,
   ctx: EnrichmentContext,
@@ -372,7 +436,7 @@ export async function generateGeminiAbout(
   const hasRisks = Array.isArray(ctx.risks) && ctx.risks.length > 0;
   const sourceTextAvailable = hasSourceText(ctx);
   const filingUrl = getFilingUrl(ctx);
-  const searchNeeded = !filingUrl;
+  const searchNeeded = true;
   const sourceHash = computeSourceHash({ ...ctx, description: effectiveDescription });
   const knownFields = getKnownIssueFields(ctx);
 
@@ -426,8 +490,8 @@ export async function generateGeminiAbout(
       ctx.listingExchange ? `Listing exchange: ${ctx.listingExchange}` : null,
       ctx.registrar ? `Registrar: ${ctx.registrar}` : null,
     ].filter((value): value is string => Boolean(value)),
-    filingUrl ? `Public company filing: ${filingUrl}. Read it using URL Context.` : null,
-    searchNeeded ? 'Use one targeted Google Search to find the exact issuer and verify its sector and business from an official company website, exchange filing, or prospectus. If identity or business activities cannot be verified, return INSUFFICIENT_CONTEXT.' : null,
+    filingUrl ? `Known public company filing: ${filingUrl}. Verify it through Google Search before citing it.` : null,
+    'Use one targeted Google Search to find the exact issuer and verify its sector and business from an official company website, exchange filing, or prospectus. If identity or business activities cannot be verified, return INSUFFICIENT_CONTEXT.',
     hasStrengths ? `Strengths: ${(ctx.strengths as string[]).join(', ')}` : null,
     hasRisks ? `Risk Factors: ${(ctx.risks as string[]).join(', ')}` : null,
   ]
@@ -472,21 +536,25 @@ CRITICAL GROUNDING RULES:
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemInstruction }] },
           contents: [{ parts: [{ text: contextDetails }] }],
-          ...(filingUrl ? { tools: [{ urlContext: {} }] } : {}),
-          ...(searchNeeded ? { tools: [{ googleSearch: {} }] } : {}),
+          tools: [{ googleSearch: {} }],
           generationConfig: {
             temperature: 0.2,
             maxOutputTokens: 1200,
-            thinkingConfig: { thinkingLevel: 'low' },
+            thinkingConfig: { thinkingBudget: 512 },
           },
         }),
       }
     );
 
     if (!response.ok) {
-      geminiError = `Gemini HTTP ${response.status}`;
-      const resetAt = nextIstanbulQuotaReset();
-      await usageTracker.lockProvider('gemini', resetAt, `Gemini HTTP ${response.status}; retry deferred to next IST day.`);
+      const detail = await getSafeProviderError(response);
+      geminiError = `Gemini HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
+      // A 503 is transient service load, not a daily quota exhaustion. Keep a
+      // short durable cooldown so the next scheduled slot can retry Gemini.
+      const resetAt = response.status === 503
+        ? new Date(Date.now() + 60 * 60 * 1000)
+        : nextIstanbulQuotaReset();
+      await usageTracker.lockProvider('gemini', resetAt, `${geminiError}; retry deferred until ${resetAt.toISOString()}.`);
     }
     else {
 
@@ -545,7 +613,7 @@ CRITICAL GROUNDING RULES:
   const missing = issueResearchFields.filter((field) => !mergedIssue[field] && !knownFields.includes(field));
   const missingText = !geminiText && !previousResearch.text;
   let groqResult: Awaited<ReturnType<typeof requestGroqFallback>> = null;
-  if (missingText && process.env.GROQ_API_KEY) {
+  if ((missingText || missing.length > 0) && process.env.GROQ_API_KEY && !groqResult) {
     const knownContext = [
       ctx.companyName ? `Company name: ${ctx.companyName}` : '',
       ctx.category ? `IPO board category (not a business sector): ${ctx.category}` : '',
@@ -563,10 +631,14 @@ CRITICAL GROUNDING RULES:
       'Missing field: source-verified company overview',
     ].filter(Boolean);
     const fallbackContext = knownContext.join('\n');
-    groqResult = await requestGroqFallback(['text'], fallbackContext);
+    groqResult = await requestGroqFallback(missingText ? ['text', ...missing] : missing, fallbackContext);
   }
   const groqText = groqResult?.sources.length && validateGeminiOutput(groqResult.text || '', contextDetails, true) ? groqResult.text!.trim() : '';
-  const finalText = geminiText || previousResearch.text || groqText;
+  const tavilyResult = !geminiText && !groqText && !previousResearch.text && process.env.TAVILY_API_KEY
+    ? await requestTavilySearch(ctx.companyName) : null;
+  const tavilyText = tavilyResult?.sources.length && validateGeminiOutput(tavilyResult.text || '', contextDetails, true)
+    ? tavilyResult.text!.trim() : '';
+  const finalText = geminiText || groqText || tavilyText || previousResearch.text;
   const acceptedGroqIssue = groqResult?.sources.some(isOfficialOfferDocument)
     ? Object.fromEntries(Object.entries(groqResult.issue ?? {}).filter(([field]) => missing.includes(field as typeof missing[number]))) as typeof mergedIssue
     : {};
@@ -575,8 +647,8 @@ CRITICAL GROUNDING RULES:
   for (const [field, value] of Object.entries(previousResearch.issue ?? {})) {
     if (!value.approximate) finalIssue[field as keyof typeof finalIssue] = value;
   }
-  const combinedSources = [...new Map([...(previousResearch.sources ?? []), ...geminiSources, ...(groqResult?.sources ?? [])].map((source) => [source.url, source])).values()];
-  const hasNewData = Boolean(geminiText || Object.keys(geminiIssue).length || groqText || Object.keys(acceptedGroqIssue).length);
+  const combinedSources = [...new Map([...(previousResearch.sources ?? []), ...geminiSources, ...(groqResult?.sources ?? []), ...(tavilyText ? tavilyResult?.sources ?? [] : [])].map((source) => [source.url, source])).values()];
+  const hasNewData = Boolean(geminiText || Object.keys(geminiIssue).length || groqText || tavilyText || Object.keys(acceptedGroqIssue).length);
   const staleUnsupportedApproximateFields = Boolean(isDatabaseConfigured()) &&
     Object.keys(readResearchSummary((await db.select({ aiDescription: ipos.aiDescription }).from(ipos).where(eq(ipos.id, ipoId)).limit(1))[0]?.aiDescription).issue ?? {}).length !== Object.keys(finalIssue).length;
   if (hasNewData || staleUnsupportedApproximateFields) {
@@ -585,7 +657,7 @@ CRITICAL GROUNDING RULES:
       sources: combinedSources,
       issue: finalIssue,
       providers: {
-        about: geminiText ? 'Gemini' : groqText ? `Groq ${groqResult?.keyIndex ?? ''}`.trim() : previousResearch.text ? 'Database' : null,
+        about: geminiText ? 'Gemini' : groqText ? `Groq ${groqResult?.keyIndex ?? ''}`.trim() : tavilyText ? 'Tavily' : previousResearch.text ? 'Database' : null,
         issue: Object.fromEntries([
           ...Object.keys(geminiIssue).map((field) => [field, 'Gemini']),
           ...Object.keys(acceptedGroqIssue).map((field) => [field, `Groq ${groqResult?.keyIndex ?? ''}`.trim()]),
@@ -612,5 +684,5 @@ CRITICAL GROUNDING RULES:
     // invocations cannot spend more provider calls on this IPO the same day.
     await db.update(ipos).set({ aiSourceHash: sourceHash, aiGeneratedAt: now, aiModelVersion: RESEARCH_PIPELINE_VERSION.slice(0, 50) }).where(eq(ipos.id, ipoId));
   }
-  return { aiDescription: null, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: now, status: 'FALLBACK_ERROR', error: groqResult?.error || geminiError || (apiKey ? 'No provider returned verifiable or useful details' : 'Gemini API key missing; Groq fallback returned no details') };
+  return { aiDescription: null, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: now, status: 'FALLBACK_ERROR', error: geminiError || groqResult?.error || tavilyResult?.error || 'No provider returned verifiable research' };
 }

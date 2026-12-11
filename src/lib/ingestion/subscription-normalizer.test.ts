@@ -1,0 +1,55 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { normalizeIpoAlertsSubscription } from './subscription-normalizer.ts';
+import { isSubscriptionOfferOpen } from './offer-window.ts';
+
+test('IPO Alerts documented overall subscription fields normalize for Neon', () => {
+  const result = normalizeIpoAlertsSubscription({
+    slug: 'example-ipo',
+    name: 'Example Limited',
+    symbol: 'EXAMPLE',
+    subscription: {
+      noOfSharesOffered: 94_436_030,
+      noOfsharesBid: 3_076_873_492,
+      timesSubscribed: 32.58,
+      updatedAt: '2026-12-11T08:03:00.000Z',
+    },
+  });
+
+  assert.equal(result?.totalSubscription, 32.58);
+  assert.equal(result?.sharesOffered, 94_436_030);
+  assert.equal(result?.sharesBid, 3_076_873_492);
+  assert.equal(result?.symbol, 'EXAMPLE');
+});
+
+test('IPO Alerts subscription derives total only from real shares or complete category values', () => {
+  const fromShares = normalizeIpoAlertsSubscription({
+    slug: 'shares-ipo',
+    subscription: { noOfSharesOffered: 100, noOfsharesBid: 250 },
+  });
+  assert.equal(fromShares?.totalSubscription, 2.5);
+
+  const fromCategories = normalizeIpoAlertsSubscription({
+    slug: 'categories-ipo',
+    subscription: { categories: { qib: 1.2, nii: 0.8, retail: 3.1 } },
+  });
+  assert.equal(fromCategories?.totalSubscription, 5.1);
+});
+
+test('IPO Alerts missing bid data stays unavailable instead of inventing a zero', () => {
+  assert.equal(normalizeIpoAlertsSubscription({ slug: 'no-bids-ipo' }), null);
+  assert.equal(normalizeIpoAlertsSubscription({ slug: 'no-bids-ipo', subscription: { timesSubscribed: '—' } }), null);
+});
+
+test('subscription ingestion includes a database-CLOSED IPO through its close date', () => {
+  assert.equal(isSubscriptionOfferOpen('CLOSED', '2026-12-09', '2026-12-11', '2026-12-11'), true);
+  assert.equal(isSubscriptionOfferOpen('CLOSED', '2026-12-09', '2026-12-11', '2026-12-12'), false);
+  assert.equal(isSubscriptionOfferOpen('OPEN', '2026-12-12', '2026-12-13', '2026-12-11'), false);
+});
+
+test('subscription offer timestamps stored at IST midnight keep their IST calendar day', () => {
+  const start = '2026-12-08T18:30:00.000Z';
+  const end = new Date('2026-12-10T18:30:00.000Z');
+  assert.equal(isSubscriptionOfferOpen('CLOSED', start, end, '2026-12-11'), true);
+  assert.equal(isSubscriptionOfferOpen('CLOSED', start, end, '2026-12-12'), false);
+});

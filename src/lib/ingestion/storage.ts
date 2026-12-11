@@ -33,6 +33,7 @@ import {
   mergeListingResults,
 } from './merger';
 import { DOCUMENT_FIELDS, isCanonicalIpo, isOfficialDocumentPayload, normalizeCompanyIdentity, stageFingerprint, type IpoSourceMetadata } from './canonical';
+import { isSubscriptionOfferOpen } from './offer-window';
 
 const EMPTY_PROVIDER_VALUES = /^(?:-|–|—|unavailable|not available|n\/a|na|null|none|unknown)$/i;
 
@@ -83,6 +84,18 @@ function cleanExistingDates(row: typeof ipoDates.$inferSelect): typeof ipoDates.
     if (typeof value === 'string' && EMPTY_PROVIDER_VALUES.test(value.trim())) (cleaned as unknown as Record<string, unknown>)[field] = null;
   }
   return cleaned;
+}
+
+function offerWindowsOverlap(
+  existingStart: string | Date | null | undefined,
+  existingEnd: string | Date | null | undefined,
+  incomingStart: string | null | undefined,
+  incomingEnd: string | null | undefined,
+): boolean {
+  if (!existingStart || !existingEnd || !incomingStart || !incomingEnd) return false;
+  const priorStart = String(existingStart).slice(0, 10);
+  const priorEnd = String(existingEnd).slice(0, 10);
+  return incomingStart <= priorEnd && priorStart <= incomingEnd;
 }
 
 function matchesProviderIdentity(
@@ -191,7 +204,77 @@ export async function saveIngestionDataToNeon(
         validationIssues.push({ slug: rawItem.slug, warnings: [], errors: ['Provider identifiers resolve to conflicting IPO rows'] });
         continue;
       }
-      const matchedIpo = isinMatches[0] ?? symbolMatches[0] ?? slugMatches[0] ?? stableMatches[0];
+      let matchedIpo = isinMatches[0] ?? symbolMatches[0] ?? slugMatches[0] ?? stableMatches[0];
+
+      // A provider can publish the same IPO under a changed slug or mistaken
+      // exchange ticker. Use normalized issuer name only when the offer window
+      // overlaps; conflicting canonical identifiers are quarantined instead
+      // of creating a second public IPO row.
+      if (!matchedIpo) {
+        const normalizedName = normalizeCompanyIdentity(rawItem.companyName);
+        if (normalizedName.length >= 5) {
+          const sameBoardRows = await db
+            .select({
+              ipo: ipos,
+              offerStartDate: ipoDates.offerStartDate,
+              offerEndDate: ipoDates.offerEndDate,
+            })
+            .from(ipos)
+            .leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
+            .where(and(eq(ipos.isArchived, false), eq(ipos.category, rawItem.category)));
+          const sameOfferRows = sameBoardRows.filter((row) =>
+            normalizeCompanyIdentity(row.ipo.companyName) === normalizedName &&
+            offerWindowsOverlap(
+              row.offerStartDate,
+              row.offerEndDate,
+              rawItem.dates.offerStartDate,
+              rawItem.dates.offerEndDate,
+            )
+          );
+
+          if (sameOfferRows.length === 1) {
+            const candidate = sameOfferRows[0].ipo;
+            const conflictingIsin = Boolean(rawItem.isin && candidate.isin && rawItem.isin.trim().toUpperCase() !== candidate.isin.trim().toUpperCase());
+            const conflictingSymbol = Boolean(rawItem.symbol && candidate.symbol && rawItem.symbol.trim().toUpperCase() !== candidate.symbol.trim().toUpperCase());
+            if (conflictingIsin || conflictingSymbol) {
+              const fingerprint = stageFingerprint(rawItem);
+              await db.insert(ipoStagingRecords).values({
+                fingerprint,
+                providerId,
+                companyName: rawItem.companyName,
+                symbol: rawItem.symbol,
+                isin: rawItem.isin,
+                reason: 'Same issuer and offer dates have conflicting canonical identifiers',
+                payload: rawItem,
+                lastSeenAt: fetchedAt,
+              }).onConflictDoUpdate({
+                target: ipoStagingRecords.fingerprint,
+                set: { providerId, companyName: rawItem.companyName, symbol: rawItem.symbol, isin: rawItem.isin, payload: rawItem, lastSeenAt: fetchedAt },
+              });
+              validationIssues.push({ slug: rawItem.slug, warnings: [], errors: ['Issuer/date match has conflicting ISIN or exchange symbol; record quarantined'] });
+              continue;
+            }
+            matchedIpo = candidate;
+          } else if (sameOfferRows.length > 1) {
+            const fingerprint = stageFingerprint(rawItem);
+            await db.insert(ipoStagingRecords).values({
+              fingerprint,
+              providerId,
+              companyName: rawItem.companyName,
+              symbol: rawItem.symbol,
+              isin: rawItem.isin,
+              reason: 'Multiple canonical rows match issuer name and overlapping offer dates',
+              payload: rawItem,
+              lastSeenAt: fetchedAt,
+            }).onConflictDoUpdate({
+              target: ipoStagingRecords.fingerprint,
+              set: { providerId, companyName: rawItem.companyName, symbol: rawItem.symbol, isin: rawItem.isin, payload: rawItem, lastSeenAt: fetchedAt },
+            });
+            validationIssues.push({ slug: rawItem.slug, warnings: [], errors: ['Issuer/date identity is ambiguous; record quarantined'] });
+            continue;
+          }
+        }
+      }
 
       const existingIpo: typeof ipos.$inferSelect | undefined = matchedIpo ? cleanExistingIpo(matchedIpo) : undefined;
 
@@ -527,7 +610,7 @@ export async function saveIngestionDataToNeon(
       const target = matches[0];
       const openDate = target.offerStartDate ? String(target.offerStartDate) : undefined;
       const closeDate = target.offerEndDate ? String(target.offerEndDate) : undefined;
-      if (target.status !== 'OPEN' || (openDate && openDate > asOfDate) || (closeDate && closeDate < asOfDate)) continue;
+      if (!isSubscriptionOfferOpen(target.status, openDate, closeDate, asOfDate)) continue;
 
       const validation = validateSubscriptionPayload(sub);
       if (!validation.isValid || !validation.data) continue;

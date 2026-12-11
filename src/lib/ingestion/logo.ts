@@ -7,6 +7,18 @@ import { usageTracker } from './usage-tracker';
 type BrandFormat = { src?: unknown; format?: unknown };
 type BrandLogo = { type?: unknown; formats?: unknown };
 
+// Explicit domains are accepted only where an issuer filing identifies them.
+const VERIFIED_ISSUER_DOMAIN_OVERRIDES: Record<string, readonly string[]> = {
+  // The issuer-hosted RHP documents for these companies resolve directly to
+  // their corporate domains; the domains are never inferred from IPO names.
+  cloud: ['cloudinteriors.in'],
+  motheragri: ['motheragrifood.com'],
+  // The RHP names incredholdings.com as the issuer site and uses an @incred.com
+  // compliance contact. Brandfetch did not index the issuer site, so try the
+  // filing-confirmed InCred brand domain as a single explicit fallback.
+  incr: ['incred.com'],
+};
+
 function normalizeDomain(value: string): string | null {
   try {
     const candidate = value.startsWith('http://') || value.startsWith('https://') ? value : `https://${value}`;
@@ -127,7 +139,7 @@ async function uploadLogoToCloudinary(sourceUrl: string, slug: string): Promise<
  * retried on a later scheduled run, while a definitive no-logo result is
  * recorded once so the app can continue showing initials without repeat calls.
  */
-export async function refreshNextIpoLogo() {
+export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFound?: boolean }) {
   if (!isDatabaseConfigured()) return { status: 'skipped', reason: 'database_unconfigured' } as const;
   const brandKey = process.env.BRANDFETCH_API_KEY?.trim();
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME?.trim();
@@ -206,6 +218,7 @@ export async function refreshNextIpoLogo() {
     isNull(ipos.logoAttemptedAt),
     and(eq(ipos.logoStatus, 'error'), lt(ipos.logoAttemptedAt, retryBefore)),
     and(eq(ipos.logoStatus, 'processing'), lt(ipos.logoAttemptedAt, abandonedBefore)),
+    ...(options?.retryNotFound ? [eq(ipos.logoStatus, 'not_found')] : []),
   );
   const activeTarget = and(
     eq(ipos.isArchived, false),
@@ -219,12 +232,14 @@ export async function refreshNextIpoLogo() {
   const [target] = await db.select({ id: ipos.id, slug: ipos.slug, officialWebsite: ipos.officialWebsite })
     .from(ipos)
     .leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
-    .where(activeTarget)
+    .where(options?.slug ? and(activeTarget, eq(ipos.slug, options.slug)) : activeTarget)
     .orderBy(asc(ipos.logoAttemptedAt), asc(ipos.updatedAt))
     .limit(1);
   if (!target?.officialWebsite) return { status: 'empty', reason: 'no_verified_website_pending_logo' } as const;
 
-  const domain = normalizeDomain(target.officialWebsite);
+  const domains = VERIFIED_ISSUER_DOMAIN_OVERRIDES[target.slug]
+    ?? [normalizeDomain(target.officialWebsite)].filter((value): value is string => Boolean(value));
+  const domain = domains[0];
   const siblings = await db.select({ id: ipos.id })
     .from(ipos)
     .leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
@@ -284,7 +299,15 @@ export async function refreshNextIpoLogo() {
   }
 
   try {
-    const sourceUrl = await lookupOfficialBrandLogo(domain);
+    let sourceUrl: string | null = null;
+    let matchedDomain: string | undefined;
+    for (const candidateDomain of domains) {
+      sourceUrl = await lookupOfficialBrandLogo(candidateDomain);
+      if (sourceUrl) {
+        matchedDomain = candidateDomain;
+        break;
+      }
+    }
     if (!sourceUrl) {
       await db.update(ipos).set({ logoStatus: 'not_found', logoAttemptedAt: now }).where(inArray(ipos.id, claimedIds));
       return { status: 'not_found', slug: target.slug, domain } as const;
@@ -301,7 +324,7 @@ export async function refreshNextIpoLogo() {
       logoAttemptedAt: now,
       logoStatus: 'verified',
     }).where(inArray(ipos.id, claimedIds));
-    return { status: 'saved', slug: target.slug, domain } as const;
+    return { status: 'saved', slug: target.slug, domain: matchedDomain ?? domain } as const;
   } catch (error) {
     await db.update(ipos).set({ logoStatus: 'error', logoAttemptedAt: now }).where(inArray(ipos.id, claimedIds));
     return { status: 'error', slug: target.slug, reason: error instanceof Error ? error.message : 'logo_fetch_failed' } as const;
