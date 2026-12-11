@@ -15,6 +15,14 @@ function nextIstanbulQuotaReset(): Date {
   return new Date(Date.UTC(year, month - 1, day + 1, -5, -30));
 }
 
+function researchRetryAt(status: number, message: string): Date {
+  if (status === 429 || status === 402 || (status === 403 && /quota|resource[_ ]exhausted|rate.?limit/i.test(message))) {
+    return nextIstanbulQuotaReset();
+  }
+  if (status >= 500) return new Date(Date.now() + 9 * 60 * 1000);
+  return new Date(Date.now() + 30 * 60 * 1000);
+}
+
 export interface EnrichmentContext {
   companyName: string;
   category?: string | null;
@@ -57,12 +65,6 @@ function getFilingUrl(ctx: EnrichmentContext): string | undefined {
       // Ignore malformed links from providers.
     }
   }
-}
-
-function hasSourceText(ctx: EnrichmentContext): boolean {
-  return Boolean(ctx.description?.trim() && ctx.description.trim().length >= 15) ||
-    (Array.isArray(ctx.strengths) && ctx.strengths.length > 0) ||
-    (Array.isArray(ctx.risks) && ctx.risks.length > 0);
 }
 
 function parseJsonObject(text: string): Record<string, unknown> | null {
@@ -326,9 +328,9 @@ async function requestGroqFallback(
         const detail = await getSafeProviderError(response);
         lastError = `Groq HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
         console.warn(`[Groq Enrichment] Key ${index + 1} returned ${lastError}`);
-        const resetAt = nextIstanbulQuotaReset();
+        const resetAt = researchRetryAt(response.status, lastError);
         groqKeyCooldownUntil = resetAt.getTime();
-        await usageTracker.lockProvider('groq', resetAt, `${lastError}; retry deferred to next IST day.`);
+        await usageTracker.lockProvider('groq', resetAt, `${lastError}; retry deferred until ${resetAt.toISOString()}.`);
         break;
       }
       const payload = await response.json();
@@ -372,9 +374,9 @@ async function requestGroqFallback(
     } catch (error) {
       lastError = `Groq key ${index + 1} request failed: ${error instanceof Error ? error.message : 'network or response error'}`;
       console.warn(`[Groq Enrichment] Key ${index + 1} request failed safely:`, lastError);
-      const resetAt = nextIstanbulQuotaReset();
+      const resetAt = new Date(Date.now() + 9 * 60 * 1000);
       groqKeyCooldownUntil = resetAt.getTime();
-      await usageTracker.lockProvider('groq', resetAt, 'Groq request failed; retry deferred to next IST day.');
+      await usageTracker.lockProvider('groq', resetAt, `Groq request failed; retry deferred until ${resetAt.toISOString()}.`);
       break;
     }
   }
@@ -434,7 +436,6 @@ export async function generateGeminiAbout(
   const effectiveDescription = ctx.description?.trim() || null;
   const hasStrengths = Array.isArray(ctx.strengths) && ctx.strengths.length > 0;
   const hasRisks = Array.isArray(ctx.risks) && ctx.risks.length > 0;
-  const sourceTextAvailable = hasSourceText(ctx);
   const filingUrl = getFilingUrl(ctx);
   const searchNeeded = true;
   const sourceHash = computeSourceHash({ ...ctx, description: effectiveDescription });
@@ -549,11 +550,7 @@ CRITICAL GROUNDING RULES:
     if (!response.ok) {
       const detail = await getSafeProviderError(response);
       geminiError = `Gemini HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
-      // A 503 is transient service load, not a daily quota exhaustion. Keep a
-      // short durable cooldown so the next scheduled slot can retry Gemini.
-      const resetAt = response.status === 503
-        ? new Date(Date.now() + 60 * 60 * 1000)
-        : nextIstanbulQuotaReset();
+      const resetAt = researchRetryAt(response.status, geminiError);
       await usageTracker.lockProvider('gemini', resetAt, `${geminiError}; retry deferred until ${resetAt.toISOString()}.`);
     }
     else {
@@ -594,7 +591,7 @@ CRITICAL GROUNDING RULES:
     } catch {
       researchedText = cleanGenerated;
     }
-    geminiText = (sourceTextAvailable || sources.length) && validateGeminiOutput(researchedText, contextDetails, sources.length > 0)
+    geminiText = sources.length > 0 && validateGeminiOutput(researchedText, contextDetails, true)
       ? researchedText : '';
     if (hasGroundedSource || hasFilingEvidence) {
       geminiIssue = issue;
@@ -605,7 +602,8 @@ CRITICAL GROUNDING RULES:
     const errMsg = err instanceof Error ? err.message : String(err);
     console.warn('[Gemini Enrichment] Request failed safely:', errMsg);
     geminiError = errMsg;
-    await usageTracker.lockProvider('gemini', nextIstanbulQuotaReset(), 'Gemini request failed; retry deferred to next IST day.');
+    const resetAt = new Date(Date.now() + 9 * 60 * 1000);
+    await usageTracker.lockProvider('gemini', resetAt, `Gemini request failed; retry deferred until ${resetAt.toISOString()}.`);
   }
   else if (apiKey) geminiError = 'Gemini Neon quota or pacing gate is active';
 
