@@ -7,12 +7,16 @@ export async function refreshIpoLifecycle() {
   if (!isDatabaseConfigured()) return { updated: 0, frozen: 0, archived: 0, deleted: 0, skipped: true };
   const staged = await db.execute<{ updated: number }>(sql`
     WITH ist_today AS (
-      SELECT (NOW() AT TIME ZONE 'Asia/Kolkata')::date AS day
+      SELECT
+        (NOW() AT TIME ZONE 'Asia/Kolkata')::date AS day,
+        (NOW() AT TIME ZONE 'Asia/Kolkata')::time AS local_time
     ), updated_rows AS (
       UPDATE ${ipos} AS i
       SET status = CASE
         WHEN d.listing_date IS NOT NULL AND d.listing_date <= t.day THEN 'LISTED'::ipo_status
-        WHEN d.offer_end_date IS NOT NULL AND d.offer_end_date < t.day THEN 'CLOSED'::ipo_status
+        WHEN d.offer_end_date IS NOT NULL AND (
+          d.offer_end_date < t.day OR (d.offer_end_date = t.day AND t.local_time >= TIME '17:30')
+        ) THEN 'CLOSED'::ipo_status
         WHEN d.offer_start_date IS NOT NULL AND d.offer_start_date <= t.day THEN 'OPEN'::ipo_status
         ELSE i.status
       END,
@@ -22,7 +26,9 @@ export async function refreshIpoLifecycle() {
         AND i.is_archived = FALSE
         AND i.status <> CASE
           WHEN d.listing_date IS NOT NULL AND d.listing_date <= t.day THEN 'LISTED'::ipo_status
-          WHEN d.offer_end_date IS NOT NULL AND d.offer_end_date < t.day THEN 'CLOSED'::ipo_status
+          WHEN d.offer_end_date IS NOT NULL AND (
+            d.offer_end_date < t.day OR (d.offer_end_date = t.day AND t.local_time >= TIME '17:30')
+          ) THEN 'CLOSED'::ipo_status
           WHEN d.offer_start_date IS NOT NULL AND d.offer_start_date <= t.day THEN 'OPEN'::ipo_status
           ELSE i.status
         END
@@ -50,10 +56,8 @@ export async function refreshIpoLifecycle() {
       WHERE d.ipo_id = i.id
         AND latest.ipo_id = i.id
         AND i.is_archived = FALSE
-        AND i.last_pre_listing_rumor IS NULL
-        AND (i.status IN ('CLOSED'::ipo_status, 'LISTED'::ipo_status)
-          OR (d.offer_end_date IS NOT NULL AND d.offer_end_date < t.day)
-          OR (d.listing_date IS NOT NULL AND d.listing_date <= t.day))
+        AND (i.status = 'LISTED'::ipo_status OR (d.listing_date IS NOT NULL AND d.listing_date <= t.day))
+        AND (i.last_pre_listing_rumor_at IS NULL OR latest.source_timestamp > i.last_pre_listing_rumor_at)
       RETURNING i.id
     )
     SELECT COUNT(*)::int AS frozen FROM frozen_rows

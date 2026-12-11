@@ -11,12 +11,13 @@ import { saveIngestionDataToNeon, recordIngestionFailureLog } from './storage';
 import { usageTracker, ProviderUsageReport } from './usage-tracker';
 import { recalculateAllIpoActionScores } from '@/lib/services/ipo-action-engine';
 import { db, isDatabaseConfigured } from '@/db';
-import { ipos, ipoDates } from '@/db/schema';
-import { and, eq, gte, lte, or } from 'drizzle-orm';
+import { ipos, ipoDates, ingestionLogs } from '@/db/schema';
+import { and, desc, eq, gte, inArray, lte, or, sql } from 'drizzle-orm';
 import { cleanupExpiredIpoData } from '@/lib/data/retention';
 import { getDaysPriorIST, getISTDateString } from '@/lib/data/ipos';
 import { saveMarketQuoteSnapshot } from '@/lib/data/market-quote-snapshot';
-import { isSubscriptionOfferOpen } from './offer-window';
+import { getISTTimeString, isSubscriptionOfferOpen } from './offer-window';
+import { getNextIpoAlertsPage } from './page-rotation';
 
 export interface QuotaLockoutInfo {
   providerId: string;
@@ -295,31 +296,42 @@ export class FallbackProviderService {
           .leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
           .where(and(eq(ipos.isArchived, false), or(eq(ipos.status, 'OPEN'), eq(ipos.status, 'CLOSED'))));
         const openRows = offerCandidates.filter((row) =>
-          isSubscriptionOfferOpen(row.status, row.offerStartDate, row.offerEndDate, asOfDate)
+          isSubscriptionOfferOpen(row.status, row.offerStartDate, row.offerEndDate, asOfDate, getISTTimeString(fetchedAt))
         );
-        const istHour = Number(new Intl.DateTimeFormat('en-GB', {
-          timeZone: 'Asia/Kolkata', hour: '2-digit', hour12: false,
-        }).format(fetchedAt));
-        const scheduledSlotsPerDay = 5; // 10:00, 12:00, 14:00, 16:00, 18:00 IST
-        const slotIndex = Math.min(scheduledSlotsPerDay - 1, Math.max(0, Math.floor((istHour - 10) / 2)));
-        const [year, month, day] = getISTDateString(fetchedAt).split('-').map(Number);
-        const dayOrdinal = Math.floor(Date.UTC(year, month - 1, day) / 86_400_000);
-        // The free Alerts plan returns one IPO per page. Rotate the five daily
-        // refreshes through the entire current open catalog instead of polling
-        // the same first five pages forever. Admin backfills may pass a page.
-        const requestedPage = Number.isInteger(options?.page) && Number(options?.page) > 0
-          ? Number(options?.page)
-          : ((dayOrdinal * scheduledSlotsPerDay + slotIndex) % Math.max(1, openRows.length)) + 1;
-        const page = Math.min(Math.max(1, requestedPage), Math.max(1, openRows.length));
+        // Page through the provider's catalog size, not the local IPO count:
+        // a missing local row (such as Atomberg) must still be discoverable on
+        // a later page. Persist each page and totalPages in the scheduled-run
+        // log so the next invocation resumes after the last provider page.
+        const [lastPageRun] = await db.select({ details: ingestionLogs.details })
+          .from(ingestionLogs)
+          .where(and(
+            inArray(ingestionLogs.status, ['CRON_COMPLETED', 'CRON_FAILED']),
+            sql`${ingestionLogs.details}->>'action' = 'scheduled_worker_run'`,
+            sql`${ingestionLogs.details}->>'mode' = 'subscription'`,
+            sql`${ingestionLogs.details}->'resultDetails'->'ipoAlerts'->>'page' IS NOT NULL`,
+          ))
+          .orderBy(desc(ingestionLogs.createdAt))
+          .limit(1);
+        const lastDetails = (lastPageRun?.details ?? {}) as Record<string, unknown>;
+        const lastIpoAlerts = ((lastDetails.resultDetails as Record<string, unknown> | undefined)?.ipoAlerts ?? {}) as Record<string, unknown>;
+        const lastPage = Number(lastIpoAlerts.page);
+        const lastTotalPages = Number(lastIpoAlerts.totalPages);
+        const page = getNextIpoAlertsPage(
+          Number.isInteger(lastPage) && lastPage > 0 ? lastPage : null,
+          lastTotalPages,
+          Number.isInteger(options?.page) ? Number(options?.page) : undefined,
+        );
         if (!openRows.length) {
           detailsMap.ipoAlerts = { status: 'skipped', reason: 'No open IPOs in Neon', page };
         } else {
-          // The free IPO Alerts tier yields one IPO per page. This schedule
-          // rotates pages 1–5, within the provider's 25-call daily cap.
+          // The free IPO Alerts tier yields one IPO per page. The cursor rotates
+          // over the provider-reported page count while the daily cap gate stays
+          // authoritative.
           const [iposList, subscriptionData] = await Promise.all([
             this.ipoAlerts.fetchIpos(page),
             this.ipoAlerts.fetchSubscriptionPage(page),
           ]);
+          const totalPages = this.ipoAlerts.getTotalPages(page);
           const saveResult = await saveIngestionDataToNeon({
             providerId: this.ipoAlerts.providerId,
             providerName: this.ipoAlerts.providerName,
@@ -332,7 +344,7 @@ export class FallbackProviderService {
           if (!saveResult.savedToDatabase) throw new Error(saveResult.error || 'Subscription data could not be saved to Neon');
           succeededProviders.push(this.ipoAlerts.providerId);
           totalRecordsProcessed += saveResult.iposProcessed + saveResult.subscriptionsProcessed;
-          detailsMap.ipoAlerts = { status: iposList.length || subscriptionData.length ? 'success' : 'empty_page', page, recordsProcessed: saveResult.iposProcessed, subscriptionCount: saveResult.subscriptionsProcessed };
+          detailsMap.ipoAlerts = { status: iposList.length || subscriptionData.length ? 'success' : 'empty_page', page, totalPages, recordsProcessed: saveResult.iposProcessed, subscriptionCount: saveResult.subscriptionsProcessed };
         }
       } catch (err) {
         const isRateLimit =

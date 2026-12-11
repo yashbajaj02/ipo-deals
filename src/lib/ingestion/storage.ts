@@ -33,7 +33,7 @@ import {
   mergeListingResults,
 } from './merger';
 import { DOCUMENT_FIELDS, isCanonicalIpo, isOfficialDocumentPayload, normalizeCompanyIdentity, stageFingerprint, type IpoSourceMetadata } from './canonical';
-import { isSubscriptionOfferOpen } from './offer-window';
+import { getISTTimeString, isSubscriptionOfferOpen } from './offer-window';
 
 const EMPTY_PROVIDER_VALUES = /^(?:-|–|—|unavailable|not available|n\/a|na|null|none|unknown)$/i;
 
@@ -563,8 +563,7 @@ export async function saveIngestionDataToNeon(
       if (matches.length !== 1) continue;
       const target = matches[0];
       const listingDate = target.listingDate ? String(target.listingDate) : undefined;
-      const closeDate = target.offerEndDate ? String(target.offerEndDate) : undefined;
-      if (!['UPCOMING', 'OPEN'].includes(target.status) || (closeDate && closeDate < asOfDate) ||
+      if (!['UPCOMING', 'OPEN', 'CLOSED'].includes(target.status) ||
           (listingDate && listingDate <= asOfDate) || !isBeforeListing(fetchedAt, listingDate) ||
           !isBeforeListing(gmp.sourceTimestamp, listingDate)) continue;
 
@@ -610,7 +609,7 @@ export async function saveIngestionDataToNeon(
       const target = matches[0];
       const openDate = target.offerStartDate ? String(target.offerStartDate) : undefined;
       const closeDate = target.offerEndDate ? String(target.offerEndDate) : undefined;
-      if (!isSubscriptionOfferOpen(target.status, openDate, closeDate, asOfDate)) continue;
+      if (!isSubscriptionOfferOpen(target.status, openDate, closeDate, asOfDate, getISTTimeString(fetchedAt))) continue;
 
       const validation = validateSubscriptionPayload(sub);
       if (!validation.isValid || !validation.data) continue;

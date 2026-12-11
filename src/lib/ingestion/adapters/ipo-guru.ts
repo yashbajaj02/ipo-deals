@@ -82,7 +82,7 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
 
     const observedAt = new Date();
     return rawList.flatMap((item) => {
-      if (item.is_listed === true || ['closed', 'listed'].includes(String(item.status || '').toLowerCase())) return [];
+      if (item.is_listed === true || String(item.status || '').toLowerCase() === 'listed') return [];
       const name = String(item.name || item.display_name || item.company_name || item.ipo_name || '').trim();
       const slug = String(item.slug || item.company_slug || item.ipo_slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, ''));
       const nested = item.gmp && typeof item.gmp === 'object' ? item.gmp as Record<string, unknown> : null;

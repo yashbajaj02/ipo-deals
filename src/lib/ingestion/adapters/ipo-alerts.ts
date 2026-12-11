@@ -30,6 +30,11 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
   readonly priorityRank = 1;
 
   private readonly rawPages = new Map<number, { expiresAt: number; promise: Promise<Record<string, unknown>[]> }>();
+  private readonly totalPagesByPage = new Map<number, number>();
+
+  getTotalPages(page: number): number {
+    return this.totalPagesByPage.get(page) ?? 0;
+  }
 
   private getApiKey(): string | undefined {
     return process.env.IPO_ALERTS_KEY || process.env.IPO_ALERTS_API_KEY;
@@ -133,6 +138,7 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
 
   private async loadRawList(page: number): Promise<Record<string, unknown>[]> {
     const result = await this.fetchPage(page);
+    this.totalPagesByPage.set(page, result.totalPages);
     return result.items;
   }
 

@@ -50,6 +50,20 @@ export function determineScheduledMode(event: ScheduledEvent): ScheduledEvaluati
     mode = 'gmp';
   } else if (cron === '30 4,6,8,10,12 * * *') {
     mode = 'subscription';
+  } else if (cron === '0,35 12,18 * * *') {
+    // UTC 12:00 is 17:30 IST (same-day offer close); UTC 18:35 is 00:05 IST
+    // for daily cleanup. The cross-product's other two slots are no-ops.
+    mode = (utcHours === 12 && utcMinutes === 0) || (utcHours === 18 && utcMinutes === 35)
+      ? 'lifecycle'
+      : 'noop';
+  } else if (cron === '0,5,30,45 4,6,8,10,12 * * 1-5') {
+    // CMP uses the 15:35 IST slot (10:05 UTC); the old 15:30 slot is retired.
+    // Minute 5 at the other hours is an intentional no-op. Subscription at
+    // 18:00 IST and the listing-day check remain in this shared quota-safe cron.
+    if (utcMinutes === 30) mode = 'subscription';
+    else if (utcMinutes === 45 && utcHours === 4) mode = 'listing';
+    else if ((utcMinutes === 0 && [4, 6, 8].includes(utcHours)) || (utcMinutes === 5 && utcHours === 10)) mode = 'cmp';
+    else mode = 'noop';
   } else if (cron === '0,30,45 4,6,8,10,12 * * 1-5') {
     // Combine subscription, CMP and listing work in one Worker cron expression.
     // Unused minute/hour combinations are explicit no-ops and make no API calls.

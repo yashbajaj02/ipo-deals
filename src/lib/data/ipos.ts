@@ -1,4 +1,5 @@
 import { isBeforeListing } from '@/lib/ipo-prices';
+import { getISTTimeString } from '@/lib/ingestion/offer-window';
 import { getIpoFeedStage, getPastIpoDate } from '@/lib/ipo-feed-stage';
 import { db, isDatabaseConfigured } from '@/db';
 import {
@@ -50,8 +51,8 @@ const GMP_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 
 function gmpStaleState(row: GmpQuote | null, status: IpoItem['status'], feedStage?: IpoItem['feedStage']): { isStale: boolean; reason?: string } {
   if (!row) return { isStale: false };
-  if (status === 'CLOSED' || status === 'LISTED' || feedStage === 'PAST') {
-    return { isStale: true, reason: 'IPO is closed/listed' };
+  if (status === 'LISTED' || feedStage === 'PAST') {
+    return { isStale: true, reason: 'IPO is listed' };
   }
   if (!row.sourceTimestamp || Date.now() - row.sourceTimestamp.getTime() > GMP_STALE_AFTER_MS) {
     return { isStale: true, reason: 'Quote older than 24 hours' };
@@ -156,7 +157,8 @@ export function calculateIpoLifecycleStatus(
   offerStartDate?: string,
   offerEndDate?: string,
   listingDate?: string,
-  istToday = getISTDateString()
+  istToday = getISTDateString(),
+  istTime = getISTTimeString(),
 ): 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED' {
   // 1. Listed: listing date has passed (or is today)
   if (listingDate && istToday >= listingDate) {
@@ -169,6 +171,12 @@ export function calculateIpoLifecycleStatus(
   // 2. Upcoming: opening date is in the future
   if (offerStartDate && istToday < offerStartDate) {
     return 'UPCOMING';
+  }
+
+  // Offers remain open through the published close date until the exchange
+  // application window closes at 17:30 IST.
+  if (offerEndDate && offerEndDate === istToday && istTime >= '17:30') {
+    return 'CLOSED';
   }
 
   // 3. Open: current date is between opening and closing dates (inclusive)
@@ -295,7 +303,8 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         offerStartDate,
         offerEndDate,
         listingDate,
-        asOfDate
+        asOfDate,
+        getISTTimeString()
       );
 
       const dates = { offerStartDate, offerEndDate, allotmentDate, listingDate };

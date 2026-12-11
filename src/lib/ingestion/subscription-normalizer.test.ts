@@ -43,6 +43,9 @@ test('IPO Alerts missing bid data stays unavailable instead of inventing a zero'
 
 test('subscription ingestion includes a database-CLOSED IPO through its close date', () => {
   assert.equal(isSubscriptionOfferOpen('CLOSED', '2026-12-09', '2026-12-11', '2026-12-11'), true);
+  assert.equal(isSubscriptionOfferOpen('OPEN', '2026-12-09', '2026-12-11', '2026-12-11', '17:29'), true);
+  assert.equal(isSubscriptionOfferOpen('OPEN', '2026-12-09', '2026-12-11', '2026-12-11', '17:30'), false);
+  assert.equal(isSubscriptionOfferOpen('CLOSED', '2026-12-09', '2026-12-11', '2026-12-11', '18:00'), false);
   assert.equal(isSubscriptionOfferOpen('CLOSED', '2026-12-09', '2026-12-11', '2026-12-12'), false);
   assert.equal(isSubscriptionOfferOpen('OPEN', '2026-12-12', '2026-12-13', '2026-12-11'), false);
 });

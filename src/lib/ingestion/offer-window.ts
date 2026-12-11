@@ -1,5 +1,16 @@
 export type OfferLifecycleStatus = 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED';
 
+export function getISTTimeString(value: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(value);
+  const part = (type: string) => parts.find((entry) => entry.type === type)?.value ?? '00';
+  return `${part('hour')}:${part('minute')}`;
+}
+
 function dateOnly(value: string | Date | null | undefined): string | undefined {
   if (!value) return undefined;
   const raw = value instanceof Date ? value.toISOString() : String(value);
@@ -22,17 +33,19 @@ function dateOnly(value: string | Date | null | undefined): string | undefined {
 
 /**
  * Database lifecycle status can lag the date-derived UI status on the close
- * date. Keep subscription ingestion aligned with the inclusive offer window.
+ * date. Keep subscription ingestion aligned with the 17:30 IST close cutoff.
  */
 export function isSubscriptionOfferOpen(
   status: OfferLifecycleStatus,
   offerStartDate: string | Date | null | undefined,
   offerEndDate: string | Date | null | undefined,
   asOfDate: string,
+  asOfTime = '00:00',
 ): boolean {
   if (status !== 'OPEN' && status !== 'CLOSED') return false;
   const start = dateOnly(offerStartDate);
   const end = dateOnly(offerEndDate);
+  if (end === asOfDate && asOfTime >= '17:30') return false;
   const insideKnownWindow = (!start || start <= asOfDate) && (!end || end >= asOfDate);
   if (!insideKnownWindow) return false;
   return status === 'OPEN' || Boolean(start && end);

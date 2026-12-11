@@ -174,12 +174,23 @@ test('Scheduler: consolidated research cron preserves IST cadence and ignores it
 });
 
 test('Scheduler: consolidated weekday market cron routes subscription, CMP, listing and no-op slots', () => {
-  const cron = '0,30,45 4,6,8,10,12 * * 1-5';
+  const cron = '0,5,30,45 4,6,8,10,12 * * 1-5';
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 4, 30) }).mode, 'subscription');
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 8, 0) }).mode, 'cmp');
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 4, 45) }).mode, 'listing');
-  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 12, 0) }).mode, 'noop');
+  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 10, 5) }).mode, 'cmp');
+  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 10, 0) }).mode, 'noop');
+  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 12, 30) }).mode, 'subscription');
+  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 12, 5) }).mode, 'noop');
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 10, 45) }).mode, 'noop');
+});
+
+test('Scheduler: lifecycle runs after same-day close and at the overnight cleanup slot', () => {
+  const cron = '0,35 12,18 * * *';
+  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 11, 12, 0) }).mode, 'lifecycle');
+  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 11, 18, 35) }).mode, 'lifecycle');
+  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 11, 12, 35) }).mode, 'noop');
+  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 11, 18, 0) }).mode, 'noop');
 });
 
 test('Scheduler: 10:35 and 10:45 IST research slots both map correctly', () => {
@@ -200,10 +211,12 @@ test('Scheduler: each configured production cron maps to its intended mode', () 
     { cron: '5,15,25,35,45,55 1-13 * * *', time: Date.UTC(2026, 11, 11, 1, 5), mode: 'noop' },
     { cron: '5,15,25,35,45,55 1-13 * * *', time: Date.UTC(2026, 11, 11, 1, 15), mode: 'research' },
     { cron: '30 0,2,4,6,8,10,12,14,16,18 * * *', time: Date.UTC(2026, 11, 11, 0, 30), mode: 'gmp' },
-    { cron: '35 18 * * *', time: Date.UTC(2026, 11, 11, 18, 35), mode: 'lifecycle' },
-    { cron: '0,30,45 4,6,8,10,12 * * 1-5', time: Date.UTC(2026, 11, 11, 4, 30), mode: 'subscription' },
-    { cron: '0,30,45 4,6,8,10,12 * * 1-5', time: Date.UTC(2026, 11, 11, 4, 0), mode: 'cmp' },
-    { cron: '0,30,45 4,6,8,10,12 * * 1-5', time: Date.UTC(2026, 11, 11, 4, 45), mode: 'listing' },
+    { cron: '0,35 12,18 * * *', time: Date.UTC(2026, 11, 11, 12, 0), mode: 'lifecycle' },
+    { cron: '0,35 12,18 * * *', time: Date.UTC(2026, 11, 11, 18, 35), mode: 'lifecycle' },
+    { cron: '0,5,30,45 4,6,8,10,12 * * 1-5', time: Date.UTC(2026, 11, 11, 4, 30), mode: 'subscription' },
+    { cron: '0,5,30,45 4,6,8,10,12 * * 1-5', time: Date.UTC(2026, 11, 11, 4, 0), mode: 'cmp' },
+    { cron: '0,5,30,45 4,6,8,10,12 * * 1-5', time: Date.UTC(2026, 11, 11, 10, 5), mode: 'cmp' },
+    { cron: '0,5,30,45 4,6,8,10,12 * * 1-5', time: Date.UTC(2026, 11, 11, 4, 45), mode: 'listing' },
   ];
 
   for (const { cron, time, mode } of cases) {

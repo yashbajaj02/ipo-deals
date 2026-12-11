@@ -153,6 +153,14 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
   const retryBefore = new Date(now.getTime() - 24 * 60 * 60 * 1000);
   const abandonedBefore = new Date(now.getTime() - 20 * 60 * 1000);
   const today = usageTracker.getTodayDateStr();
+  const listedLogoCutoff = new Date(`${today}T00:00:00.000Z`);
+  listedLogoCutoff.setUTCDate(listedLogoCutoff.getUTCDate() - 15);
+  const recentListedLogoWindow = and(
+    eq(ipos.status, 'LISTED'),
+    isNotNull(ipoDates.listingDate),
+    gte(ipoDates.listingDate, listedLogoCutoff.toISOString().slice(0, 10)),
+    lte(ipoDates.listingDate, today),
+  );
   const activeOffering = or(
     and(
       isNotNull(ipoDates.offerStartDate),
@@ -165,6 +173,12 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
       or(isNull(ipoDates.listingDate), gt(ipoDates.listingDate, today)),
     ),
   );
+  const activeNonListedLogoWindow = and(
+    inArray(ipos.status, ['UPCOMING', 'OPEN', 'CLOSED']),
+    activeOffering,
+    or(isNull(ipoDates.listingDate), gt(ipoDates.listingDate, today)),
+  );
+  const eligibleLogoWindow = or(activeNonListedLogoWindow, recentListedLogoWindow);
 
   // Repair duplicate rows from a prior overlapping invocation before applying
   // retry gates. A valid logo for the same verified issuer website is reusable
@@ -180,14 +194,17 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
       WHERE i.is_archived = FALSE
         AND i.logo_url IS NULL
         AND i.official_website IS NOT NULL
-        AND i.status IN ('UPCOMING', 'OPEN', 'CLOSED')
-        AND (d.listing_date IS NULL OR d.listing_date > t.day)
         AND (
-          (d.offer_start_date IS NOT NULL AND d.offer_start_date <= t.day
-            AND (d.offer_end_date IS NULL OR d.offer_end_date >= t.day))
-          OR
-          (d.offer_end_date IS NOT NULL AND d.offer_end_date < t.day
-            AND (d.listing_date IS NULL OR d.listing_date > t.day))
+          (i.status IN ('UPCOMING', 'OPEN', 'CLOSED')
+            AND (d.listing_date IS NULL OR d.listing_date > t.day)
+            AND (
+              (d.offer_start_date IS NOT NULL AND d.offer_start_date <= t.day
+                AND (d.offer_end_date IS NULL OR d.offer_end_date >= t.day))
+              OR
+              (d.offer_end_date IS NOT NULL AND d.offer_end_date < t.day
+                AND (d.listing_date IS NULL OR d.listing_date > t.day))
+            ))
+          OR (i.status = 'LISTED' AND d.listing_date BETWEEN t.day - 15 AND t.day)
         )
     ), best_logo AS (
       SELECT DISTINCT ON (i.official_website)
@@ -222,9 +239,7 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
   );
   const activeTarget = and(
     eq(ipos.isArchived, false),
-    inArray(ipos.status, ['UPCOMING', 'OPEN', 'CLOSED']),
-    activeOffering,
-    or(isNull(ipoDates.listingDate), gt(ipoDates.listingDate, today)),
+    eligibleLogoWindow,
     isNull(ipos.logoUrl),
     isNotNull(ipos.officialWebsite),
     eligibleAttempt,
@@ -246,9 +261,7 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
     .where(and(
       eq(ipos.isArchived, false),
       eq(ipos.officialWebsite, target.officialWebsite),
-      inArray(ipos.status, ['UPCOMING', 'OPEN', 'CLOSED']),
-      activeOffering,
-      or(isNull(ipoDates.listingDate), gt(ipoDates.listingDate, today)),
+      eligibleLogoWindow,
       isNull(ipos.logoUrl),
     ));
   const siblingIds = siblings.map((row) => row.id);
