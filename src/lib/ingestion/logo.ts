@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, lt, lte, or, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, lt, lte, or, isNull, sql } from 'drizzle-orm';
 import { db, isDatabaseConfigured } from '@/db';
 import { ipoDates, ipos } from '@/db/schema';
 import { usageTracker } from './usage-tracker';
@@ -153,6 +153,55 @@ export async function refreshNextIpoLogo() {
       or(isNull(ipoDates.listingDate), gt(ipoDates.listingDate, today)),
     ),
   );
+
+  // Repair duplicate rows from a prior overlapping invocation before applying
+  // retry gates. A valid logo for the same verified issuer website is reusable
+  // without any additional Brandfetch or Cloudinary request.
+  await db.execute(sql`
+    WITH ist_today AS (
+      SELECT (NOW() AT TIME ZONE 'Asia/Kolkata')::date AS day
+    ), active_rows AS (
+      SELECT i.id, i.official_website
+      FROM ipos AS i
+      JOIN ipo_dates AS d ON d.ipo_id = i.id
+      CROSS JOIN ist_today AS t
+      WHERE i.is_archived = FALSE
+        AND i.logo_url IS NULL
+        AND i.official_website IS NOT NULL
+        AND i.status IN ('UPCOMING', 'OPEN', 'CLOSED')
+        AND (d.listing_date IS NULL OR d.listing_date > t.day)
+        AND (
+          (d.offer_start_date IS NOT NULL AND d.offer_start_date <= t.day
+            AND (d.offer_end_date IS NULL OR d.offer_end_date >= t.day))
+          OR
+          (d.offer_end_date IS NOT NULL AND d.offer_end_date < t.day
+            AND (d.listing_date IS NULL OR d.listing_date > t.day))
+        )
+    ), best_logo AS (
+      SELECT DISTINCT ON (i.official_website)
+        i.official_website, i.logo_url, i.logo_source, i.logo_fetched_at
+      FROM ipos AS i
+      WHERE i.is_archived = FALSE
+        AND i.official_website IS NOT NULL
+        AND i.logo_url IS NOT NULL
+        AND i.logo_source = 'brandfetch-cloudinary'
+      ORDER BY i.official_website, i.logo_fetched_at DESC NULLS LAST, i.updated_at DESC
+    ), reused AS (
+      UPDATE ipos AS target
+      SET logo_url = best_logo.logo_url,
+          logo_source = best_logo.logo_source,
+          logo_fetched_at = best_logo.logo_fetched_at,
+          logo_attempted_at = NOW(),
+          logo_status = 'verified'
+      FROM active_rows
+      JOIN best_logo USING (official_website)
+      WHERE target.id = active_rows.id
+        AND target.logo_url IS NULL
+      RETURNING target.id
+    )
+    SELECT COUNT(*)::int AS copied FROM reused
+  `);
+
   const eligibleAttempt = or(
     isNull(ipos.logoAttemptedAt),
     and(eq(ipos.logoStatus, 'error'), lt(ipos.logoAttemptedAt, retryBefore)),
