@@ -10,7 +10,7 @@ import { usageTracker } from '@/lib/ingestion/usage-tracker';
 // are mapped to the retired groq/compound model for this account.
 const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const GROQ_MODEL = 'openai/gpt-oss-20b';
-export const RESEARCH_PIPELINE_VERSION = 'g35fl-lite>oss20b-browser>tavily-v7';
+export const RESEARCH_PIPELINE_VERSION = 'g35fl-lite>oss20b-browser>tavily-v8';
 let groqKeyCooldownUntil = 0;
 
 function nextIstanbulQuotaReset(): Date {
@@ -349,14 +349,15 @@ async function requestGroqFallback(
           model: GROQ_MODEL,
           // Match Groq's documented browser-search request shape. Keep the
           // search grounded and low effort; the response is parsed locally.
-          temperature: 0.2,
-          max_completion_tokens: 2048,
+          temperature: 1,
+          top_p: 1,
+          max_completion_tokens: 1024,
           stream: false,
           reasoning_effort: 'low',
           tool_choice: 'required',
           tools: [{ type: 'browser_search' }],
           messages: [
-            { role: 'user', content: `Do one targeted web search for the exact issuer ${companyName}. Inspect at most one official offer document and one official issuer profile, then stop; do not repeat searches. Use the supplied IPO name and available issue particulars only to identify the issuer. Return a concise 3–4 sentence company and sector overview in JSON only: {"text":"...","issue":{"field":{"value":"...","approximate":true}},"sources":[{"title":"...","url":"https://..."}],"rhpUrl":"...","drhpUrl":"..."}. Missing fields: ${missing.filter((field) => field !== 'text').join(', ')}. Include only exact URLs actually returned by browser search; do not invent sources or facts. Omit unknowns.` },
+            { role: 'user', content: `Search for ${companyName}; confirm the exact issuer from official sources. Return JSON only: {"text":"3–4 sentence factual company profile","issue":{"field":{"value":"...","approximate":true}},"sources":[{"title":"...","url":"https://..."}],"rhpUrl":"...","drhpUrl":"..."}. Fill only facts supported by the retrieved official company profile or offer document. Missing issue fields: ${missing.filter((field) => field !== 'text').join(', ')}. Use only exact source URLs returned by browser search; omit unknowns and recommendations.` },
           ],
         }),
       });
