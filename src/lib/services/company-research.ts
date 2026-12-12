@@ -1,6 +1,6 @@
 import { and, eq, or } from 'drizzle-orm';
 import { db, isDatabaseConfigured } from '@/db';
-import { ipos } from '@/db/schema';
+import { ipoDates, ipos } from '@/db/schema';
 import { isCanonicalIpo } from '@/lib/ingestion/canonical';
 import { readResearchSummary } from '@/lib/data/research-summary';
 import { generateGeminiAbout, RESEARCH_PIPELINE_VERSION } from './gemini-enrichment';
@@ -10,6 +10,14 @@ function istDay(value: Date | null | undefined): string | null {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
   }).format(value);
+}
+
+function isWithinVisiblePastWindow(listingDate: string | null | undefined, asOfDate: string): boolean {
+  if (!listingDate) return false;
+  const cutoff = new Date(`${asOfDate}T00:00:00.000Z`);
+  cutoff.setUTCDate(cutoff.getUTCDate() - 7);
+  const date = listingDate.slice(0, 10);
+  return date >= cutoff.toISOString().slice(0, 10) && date <= asOfDate;
 }
 
 /**
@@ -26,6 +34,8 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
 
   const rows = await db.select({
     id: ipos.id,
+    status: ipos.status,
+    listingDate: ipoDates.listingDate,
     aiDescription: ipos.aiDescription,
     aiGeneratedAt: ipos.aiGeneratedAt,
     aiModelVersion: ipos.aiModelVersion,
@@ -52,6 +62,7 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
     drhpUrl: ipos.drhpUrl,
     rhpUrl: ipos.rhpUrl,
   }).from(ipos)
+    .leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
     .where(and(
       eq(ipos.isArchived, false),
       or(eq(ipos.category, 'MAINBOARD'), eq(ipos.category, 'SME')),
@@ -66,7 +77,8 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
       [row.faceValue, row.freshIssueCrores, row.ofsCrores, row.listingExchange, row.registrar]
         .some((value) => value == null || value === '');
     const pipelineChanged = row.aiModelVersion !== RESEARCH_PIPELINE_VERSION;
-    return isCanonicalIpo(row) && (!options?.slug || row.slug === options.slug) &&
+    const visibleInApp = row.status !== 'LISTED' || isWithinVisiblePastWindow(row.listingDate, today || '');
+    return visibleInApp && isCanonicalIpo(row) && (!options?.slug || row.slug === options.slug) &&
     (needsOverview || (needsVerifiedOffer && row.aiModelVersion !== RESEARCH_PIPELINE_VERSION)) &&
     // A model-pipeline change makes a same-day failed attempt eligible once
     // under the new model. After that attempt records the current version,
