@@ -1,3 +1,4 @@
+import { readIpoMatchSignals } from './ipo-matcher.ts';
 import type { NormalizedSubscriptionPayload } from './types';
 
 function readNumber(...values: unknown[]): number | undefined {

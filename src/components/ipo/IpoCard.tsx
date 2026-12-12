@@ -13,7 +13,7 @@ import {
   BarChart2,
   Bookmark,
 } from 'lucide-react';
-import { formatPriceReturn, lastPreListingGmp } from '@/lib/ipo-prices';
+import { formatPriceReturn, lastPreListingGmp, formatLastPreListingGmp, formatOverallSubscription } from '@/lib/ipo-prices';
 import { IpoItem, IpoAction } from '@/types/ipo';
 import { cn, formatCardDateRange, formatTimelineDate } from '@/lib/utils';
 
@@ -114,23 +114,9 @@ export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps
     return `₹${gmpAmount}${pctStr}`;
   };
 
-  // Final / last recorded pre-listing rumor quote
   const lastGmp = lastPreListingGmp(ipo);
-  const formatLastGmp = () => {
-    if (lastGmp.amount == null) return '—';
-    const percentage = lastGmp.percentage;
-    return `₹${lastGmp.amount}${percentage != null ? ` (${percentage > 0 ? '+' : ''}${percentage.toFixed(1)}%)` : ''}`;
-  };
-
-  // Overall Subscription: Strictly real subscription total, never invented
-  const formatOverallSubscription = () => {
-    if (ipo.subscription?.total != null && !isNaN(ipo.subscription.total) && ipo.subscription.total >= 0) {
-      return `${ipo.subscription.total}x`;
-    }
-    if (ipo.status === 'UPCOMING') return 'Not open';
-    if (ipo.status === 'OPEN') return 'Awaiting feed';
-    return 'Not reported';
-  };
+  const formatLastGmp = () => formatLastPreListingGmp(ipo);
+  const overallSubscription = formatOverallSubscription(ipo);
 
   // Lot Size
   const formatLotSize = () => {
@@ -387,7 +373,7 @@ export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps
                 Overall Sub.
               </span>
               <strong className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 break-words">
-                {formatOverallSubscription()}
+                {overallSubscription}
               </strong>
             </div>
           </>
@@ -428,7 +414,7 @@ export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps
                 Overall Sub.
               </span>
               <strong className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-numeric block mt-0.5 truncate">
-                {formatOverallSubscription()}
+                {overallSubscription}
               </strong>
             </div>
             <div className="min-w-0">

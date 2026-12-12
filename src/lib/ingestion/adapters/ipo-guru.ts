@@ -1,3 +1,4 @@
+import { readIpoMatchSignals } from '../ipo-matcher';
 import { BaseIpoProviderAdapter } from './base';
 import {
   NormalizedGmpPayload,
@@ -99,6 +100,7 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
       const estimateRaw = nested?.estimated_listing_price ?? item.estimated_listing_price;
       const estimate = typeof estimateRaw === 'number' ? estimateRaw : Number(String(estimateRaw ?? ''));
       return [{
+        ...readIpoMatchSignals(item),
         companySlug: slug,
         companyName: name || undefined,
         symbol: String(item.symbol || item.ticker || '').trim() || undefined,

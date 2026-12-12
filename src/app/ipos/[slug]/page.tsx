@@ -12,7 +12,7 @@
 import React, { use, useState, useEffect, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { IpoItem } from '@/types/ipo';
-import { formatPriceReturn, lastPreListingGmp } from '@/lib/ipo-prices';
+import { formatPriceReturn, formatLastPreListingGmp, formatOverallSubscription } from '@/lib/ipo-prices';
 import type { IssueResearchField } from '@/lib/data/research-summary';
 import { SubscriptionGauge } from '@/components/ui/SubscriptionGauge';
 import { IpoQuickTools } from '@/components/ipo/IpoQuickTools';
@@ -706,6 +706,8 @@ export default function IpoDetailPage({ params }: PageProps) {
                     { label: 'Issue Price', result: formatPriceReturn(currentIpo.listing?.issuePrice ?? currentIpo.issuePrice) },
                     { label: 'Listing Price', result: formatPriceReturn(currentIpo.listing?.listingPrice, currentIpo.priceBandMax) },
                     { label: 'Current Price', result: formatPriceReturn(currentIpo.marketQuote?.ltp, currentIpo.priceBandMax) },
+                    { label: 'Lot Size', result: { text: currentIpo.lotSize ? `${currentIpo.lotSize} shares` : '—', tone: '' } },
+                    { label: 'Overall Sub.', result: { text: formatOverallSubscription(currentIpo), tone: '' } },
                   ].map(({ label, result }) => (
                     <div key={label} className="p-2.5 bg-slate-50 dark:bg-[#121826] rounded-xl">
                       <dt className="ipo-muted">{label}</dt>
@@ -713,7 +715,7 @@ export default function IpoDetailPage({ params }: PageProps) {
                     </div>
                   ))}
                 </dl>
-                <p className="text-xs ipo-muted">Returns are measured against the final issue price.</p>
+                <p className="text-xs ipo-muted">Returns are measured against the upper price band.</p>
                 {currentIpo.marketQuote?.lastUpdated && (
                   <p className="text-xs ipo-muted">
                     Current price via {currentIpo.marketQuote.source ?? 'market data'}, saved{' '}
@@ -723,9 +725,9 @@ export default function IpoDetailPage({ params }: PageProps) {
 
                 <div className="grid grid-cols-2 gap-2 text-xs font-numeric">
                   <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">
-                    <span className="text-[10px] text-slate-400 block">Final rumor premium before listing</span>
+                    <span className="text-[10px] text-slate-400 block">Last Pre-Listing Rumor</span>
                     <strong className="text-slate-900 dark:text-white">
-                      {lastPreListingGmp(currentIpo).amount != null ? `₹${lastPreListingGmp(currentIpo).amount}` : '—'}
+                      {formatLastPreListingGmp(currentIpo)}
                     </strong>
                   </div>
                   <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#121826]">

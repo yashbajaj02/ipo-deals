@@ -1,3 +1,4 @@
+import type { IpoMatchSignals } from './ipo-matcher';
 import { z } from 'zod';
 
 // Board Category Enum & Triage
@@ -65,7 +66,7 @@ export const NormalizedGmpPayloadSchema = z.object({
   sourceTimestamp: z.date(),
   providerId: z.string(),
 });
-export type NormalizedGmpPayload = z.infer<typeof NormalizedGmpPayloadSchema>;
+export type NormalizedGmpPayload = z.infer<typeof NormalizedGmpPayloadSchema> & IpoMatchSignals;
 
 // Normalized Subscription Payload
 export const NormalizedSubscriptionPayloadSchema = z.object({
@@ -86,7 +87,7 @@ export const NormalizedSubscriptionPayloadSchema = z.object({
   sharesBid: z.number().int().nullable().optional(),
   providerId: z.string(),
 });
-export type NormalizedSubscriptionPayload = z.infer<typeof NormalizedSubscriptionPayloadSchema>;
+export type NormalizedSubscriptionPayload = z.infer<typeof NormalizedSubscriptionPayloadSchema> & IpoMatchSignals;
 
 // External Provider Interface
 export interface ExternalIpoProviderAdapter {

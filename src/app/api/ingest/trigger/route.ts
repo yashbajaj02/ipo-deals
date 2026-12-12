@@ -192,6 +192,11 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    // The daily GMP slot at 04:30 UTC is also the listing transition at 10:00 IST.
+    if (mode === 'gmp' && isScheduledWorkerRun && scheduledTime != null) {
+      const slot = new Date(scheduledTime < 1e11 ? scheduledTime * 1000 : scheduledTime);
+      if (slot.getUTCHours() === 4 && slot.getUTCMinutes() === 30) await refreshIpoLifecycle();
+    }
     const result = await fallbackService.executeIngestionCycle({ ...bodyOptions, mode });
 
     if (mode === 'full') {

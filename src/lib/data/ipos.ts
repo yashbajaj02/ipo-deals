@@ -1,4 +1,4 @@
-import { gainFromUpperPriceBand, isBeforeListing } from '@/lib/ipo-prices';
+import { gainFromUpperPriceBand, hasListingStarted, isBeforeListing } from '@/lib/ipo-prices';
 import { getISTTimeString } from '@/lib/ingestion/offer-window';
 import { getIpoFeedStage, getPastIpoDate } from '@/lib/ipo-feed-stage';
 import { db, isDatabaseConfigured } from '@/db';
@@ -161,10 +161,10 @@ export function calculateIpoLifecycleStatus(
   istTime = getISTTimeString(),
 ): 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED' {
   // 1. Listed: listing date has passed (or is today)
-  if (listingDate && istToday >= listingDate) {
+  if (hasListingStarted(listingDate, istToday, istTime)) {
     return 'LISTED';
   }
-  if (status === 'LISTED' && (!offerStartDate || istToday >= offerStartDate)) {
+  if (status === 'LISTED' && !listingDate && (!offerStartDate || istToday >= offerStartDate)) {
     return 'LISTED';
   }
 
@@ -272,7 +272,8 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
 
       // Filter out invalid or artificial zero fallback GMP records
       const validGmpRows = ipoGmpRows.filter((row) => {
-        if (!isBeforeListing(row.sourceTimestamp, formatDateToIST(d?.listingDate))) return false;
+        if (!isBeforeListing(row.sourceTimestamp, formatDateToIST(d?.listingDate)) ||
+            !isBeforeListing(row.fetchedTimestamp, formatDateToIST(d?.listingDate))) return false;
         if (row.gmpAmount == null || isNaN(Number(row.gmpAmount))) return false;
         const amt = Number(row.gmpAmount);
         const pct = Number(row.gmpPercentage || 0);
@@ -308,8 +309,8 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
       );
 
       const dates = { offerStartDate, offerEndDate, allotmentDate, listingDate };
-      const pastDate = getPastIpoDate(dates, asOfDate);
-      const feedStage = getIpoFeedStage(dynamicStatus, dates, asOfDate);
+      const pastDate = dynamicStatus === 'LISTED' ? getPastIpoDate(dates, asOfDate) : undefined;
+      const feedStage = getIpoFeedStage(dynamicStatus);
       const gmpStaleness = gmpStaleState(latestGmpRow, dynamicStatus, feedStage);
       const liveGmpRow = gmpStaleness.isStale ? null : latestGmpRow;
       const retentionDate = listingDate ?? allotmentDate;
@@ -329,7 +330,7 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
         // A stale provider status alone is not evidence of an active issue.
         const activityDate = offerEndDate ?? offerStartDate;
         const hasUpcomingMilestone = Boolean(
-          (listingDate && listingDate > asOfDate) || (allotmentDate && allotmentDate > asOfDate)
+          (listingDate && listingDate >= asOfDate) || (allotmentDate && allotmentDate > asOfDate)
         );
         if (!hasUpcomingMilestone && (!activityDate || activityDate < activityCutoff)) {
           return [];
@@ -731,6 +732,7 @@ export async function getRecentPastIpos(options?: {
 
     const canonicalPastRows = new Map<string, (typeof matchedRows)[number]>();
     for (const row of matchedRows) {
+      if (!hasListingStarted(formatDateToIST(row.dates?.listingDate), asOfDate, getISTTimeString())) continue;
       if (!isCanonicalIpo(row.ipo)) continue;
       const key = stableIpoIdentity(row.ipo);
       const current = canonicalPastRows.get(key);
@@ -782,7 +784,8 @@ export async function getRecentPastIpos(options?: {
       const l = listingMap.get(item.id);
 
       const validGmpRows = ipoGmpRows.filter((row) => {
-        if (!isBeforeListing(row.sourceTimestamp, formatDateToIST(d?.listingDate))) return false;
+        if (!isBeforeListing(row.sourceTimestamp, formatDateToIST(d?.listingDate)) ||
+            !isBeforeListing(row.fetchedTimestamp, formatDateToIST(d?.listingDate))) return false;
         if (row.gmpAmount == null || isNaN(Number(row.gmpAmount))) return false;
         const amt = Number(row.gmpAmount);
         const pct = Number(row.gmpPercentage || 0);

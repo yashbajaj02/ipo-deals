@@ -13,13 +13,14 @@ import {
   ingestionLogs,
   ipoStagingRecords,
 } from '@/db/schema';
-import { eq, and, or, sql, desc } from 'drizzle-orm';
+import { eq, and, sql, desc } from 'drizzle-orm';
 import {
   NormalizedIpoPayload,
   NormalizedGmpPayload,
   NormalizedSubscriptionPayload,
 } from './types';
 import {
+  parseAndNormalizeDate,
   validateIpoPayload,
   validateGmpPayload,
   validateSubscriptionPayload,
@@ -30,7 +31,8 @@ import {
   mergeSubscriptionSnapshot,
   mergeGmpSnapshot,
 } from './merger';
-import { DOCUMENT_FIELDS, isCanonicalIpo, isOfficialDocumentPayload, normalizeCompanyIdentity, stageFingerprint, type IpoSourceMetadata } from './canonical';
+import { DOCUMENT_FIELDS, isCanonicalIpo, isOfficialDocumentPayload, stageFingerprint, type IpoSourceMetadata } from './canonical';
+import { resolveIpoMatch } from './ipo-matcher';
 import { getISTTimeString, isSubscriptionOfferOpen } from './offer-window';
 
 const EMPTY_PROVIDER_VALUES = /^(?:-|–|—|unavailable|not available|n\/a|na|null|none|unknown)$/i;
@@ -84,28 +86,7 @@ function cleanExistingDates(row: typeof ipoDates.$inferSelect): typeof ipoDates.
   return cleaned;
 }
 
-function offerWindowsOverlap(
-  existingStart: string | Date | null | undefined,
-  existingEnd: string | Date | null | undefined,
-  incomingStart: string | null | undefined,
-  incomingEnd: string | null | undefined,
-): boolean {
-  if (!existingStart || !existingEnd || !incomingStart || !incomingEnd) return false;
-  const priorStart = String(existingStart).slice(0, 10);
-  const priorEnd = String(existingEnd).slice(0, 10);
-  return incomingStart <= priorEnd && priorStart <= incomingEnd;
-}
-
-function matchesProviderIdentity(
-  provider: Pick<NormalizedGmpPayload | NormalizedSubscriptionPayload, 'companySlug' | 'companyName' | 'symbol' | 'isin'>,
-  ipo: Pick<NormalizedIpoPayload, 'slug' | 'companyName' | 'symbol' | 'isin'>
-): boolean {
-  if (provider.isin && ipo.isin && provider.isin.trim().toUpperCase() === ipo.isin.trim().toUpperCase()) return true;
-  if (provider.symbol && ipo.symbol && provider.symbol.trim().toUpperCase() === ipo.symbol.trim().toUpperCase()) return true;
-  if (provider.companySlug && ipo.slug && provider.companySlug.trim().toLowerCase() === ipo.slug.trim().toLowerCase()) return true;
-  const providerName = normalizeCompanyIdentity(provider.companyName);
-  return providerName.length >= 5 && providerName === normalizeCompanyIdentity(ipo.companyName);
-}
+const PENDING_GMP = 'Unmatched GMP snapshot';
 
 export interface StorageIngestionPayload {
   providerId: string;
@@ -176,102 +157,24 @@ export async function saveIngestionDataToNeon(
     // 2. Validate and upsert each IPO and its dates
     for (const providerItem of ipoList) {
       const rawItem = cleanIncomingIpo(providerItem);
-      // Match in stable-key priority order. If ISIN and symbol point to
-      // different live records, quarantine the feed row rather than merging
-      // two issuers or letting an arbitrary LIMIT 1 choose the winner.
-      const identityClauses = [sql`${ipos.slug} = ${rawItem.slug}`];
-      if (rawItem.isin) identityClauses.push(sql`upper(btrim(${ipos.isin})) = ${rawItem.isin.trim().toUpperCase()}`);
-      if (rawItem.symbol) identityClauses.push(sql`upper(btrim(${ipos.symbol})) = ${rawItem.symbol.trim().toUpperCase()}`);
-      const identityCandidates = await db
-        .select()
-        .from(ipos)
-        .where(and(eq(ipos.isArchived, false), or(...identityClauses)));
-      const isinMatches = rawItem.isin
-        ? identityCandidates.filter((row) => row.isin?.trim().toUpperCase() === rawItem.isin?.trim().toUpperCase())
-        : [];
-      const symbolMatches = rawItem.symbol
-        ? identityCandidates.filter((row) => row.symbol?.trim().toUpperCase() === rawItem.symbol?.trim().toUpperCase())
-        : [];
-      const slugMatches = identityCandidates.filter((row) => row.slug === rawItem.slug);
-      const stableMatches = [
-        ...isinMatches,
-        ...symbolMatches.filter((row) => !isinMatches.some((candidate) => candidate.id === row.id)),
-      ];
-      if (isinMatches.length > 1 || symbolMatches.length > 1 ||
-          (isinMatches.length === 1 && symbolMatches.length === 1 && isinMatches[0].id !== symbolMatches[0].id)) {
-        validationIssues.push({ slug: rawItem.slug, warnings: [], errors: ['Provider identifiers resolve to conflicting IPO rows'] });
+      const candidates = await db.select({
+        ipo: ipos, offerStartDate: ipoDates.offerStartDate, offerEndDate: ipoDates.offerEndDate,
+      }).from(ipos).leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id)).where(eq(ipos.isArchived, false));
+      const { match, ambiguous } = resolveIpoMatch({
+        ...rawItem, offerStartDate: parseAndNormalizeDate(rawItem.dates.offerStartDate),
+        offerEndDate: parseAndNormalizeDate(rawItem.dates.offerEndDate),
+      }, candidates.map(({ ipo, ...dates }) => ({ ...ipo, ...dates })), true);
+      const matchedIpo = match && candidates.find(({ ipo }) => ipo.id === match.id)?.ipo;
+      if (ambiguous) {
+        await db.insert(ipoStagingRecords).values({
+          fingerprint: stageFingerprint(rawItem), providerId, companyName: rawItem.companyName,
+          symbol: rawItem.symbol, isin: rawItem.isin, reason: 'Ambiguous or conflicting IPO identity',
+          payload: rawItem, lastSeenAt: fetchedAt,
+        }).onConflictDoUpdate({
+          target: ipoStagingRecords.fingerprint,
+          set: { payload: rawItem, lastSeenAt: fetchedAt },
+        });
         continue;
-      }
-      let matchedIpo = isinMatches[0] ?? symbolMatches[0] ?? slugMatches[0] ?? stableMatches[0];
-
-      // A provider can publish the same IPO under a changed slug or mistaken
-      // exchange ticker. Use normalized issuer name only when the offer window
-      // overlaps; conflicting canonical identifiers are quarantined instead
-      // of creating a second public IPO row.
-      if (!matchedIpo) {
-        const normalizedName = normalizeCompanyIdentity(rawItem.companyName);
-        if (normalizedName.length >= 5) {
-          const sameBoardRows = await db
-            .select({
-              ipo: ipos,
-              offerStartDate: ipoDates.offerStartDate,
-              offerEndDate: ipoDates.offerEndDate,
-            })
-            .from(ipos)
-            .leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
-            .where(and(eq(ipos.isArchived, false), eq(ipos.category, rawItem.category)));
-          const sameOfferRows = sameBoardRows.filter((row) =>
-            normalizeCompanyIdentity(row.ipo.companyName) === normalizedName &&
-            offerWindowsOverlap(
-              row.offerStartDate,
-              row.offerEndDate,
-              rawItem.dates.offerStartDate,
-              rawItem.dates.offerEndDate,
-            )
-          );
-
-          if (sameOfferRows.length === 1) {
-            const candidate = sameOfferRows[0].ipo;
-            const conflictingIsin = Boolean(rawItem.isin && candidate.isin && rawItem.isin.trim().toUpperCase() !== candidate.isin.trim().toUpperCase());
-            const conflictingSymbol = Boolean(rawItem.symbol && candidate.symbol && rawItem.symbol.trim().toUpperCase() !== candidate.symbol.trim().toUpperCase());
-            if (conflictingIsin || conflictingSymbol) {
-              const fingerprint = stageFingerprint(rawItem);
-              await db.insert(ipoStagingRecords).values({
-                fingerprint,
-                providerId,
-                companyName: rawItem.companyName,
-                symbol: rawItem.symbol,
-                isin: rawItem.isin,
-                reason: 'Same issuer and offer dates have conflicting canonical identifiers',
-                payload: rawItem,
-                lastSeenAt: fetchedAt,
-              }).onConflictDoUpdate({
-                target: ipoStagingRecords.fingerprint,
-                set: { providerId, companyName: rawItem.companyName, symbol: rawItem.symbol, isin: rawItem.isin, payload: rawItem, lastSeenAt: fetchedAt },
-              });
-              validationIssues.push({ slug: rawItem.slug, warnings: [], errors: ['Issuer/date match has conflicting ISIN or exchange symbol; record quarantined'] });
-              continue;
-            }
-            matchedIpo = candidate;
-          } else if (sameOfferRows.length > 1) {
-            const fingerprint = stageFingerprint(rawItem);
-            await db.insert(ipoStagingRecords).values({
-              fingerprint,
-              providerId,
-              companyName: rawItem.companyName,
-              symbol: rawItem.symbol,
-              isin: rawItem.isin,
-              reason: 'Multiple canonical rows match issuer name and overlapping offer dates',
-              payload: rawItem,
-              lastSeenAt: fetchedAt,
-            }).onConflictDoUpdate({
-              target: ipoStagingRecords.fingerprint,
-              set: { providerId, companyName: rawItem.companyName, symbol: rawItem.symbol, isin: rawItem.isin, payload: rawItem, lastSeenAt: fetchedAt },
-            });
-            validationIssues.push({ slug: rawItem.slug, warnings: [], errors: ['Issuer/date identity is ambiguous; record quarantined'] });
-            continue;
-          }
-        }
       }
 
       const existingIpo: typeof ipos.$inferSelect | undefined = matchedIpo ? cleanExistingIpo(matchedIpo) : undefined;
@@ -315,7 +218,7 @@ export async function saveIngestionDataToNeon(
       }
 
       const item = validation.data;
-      if (!isCanonicalIpo(item)) {
+      if (!existingIpo && !isCanonicalIpo(item)) {
         const fingerprint = stageFingerprint(item);
         await db.insert(ipoStagingRecords).values({
           fingerprint,
@@ -330,9 +233,6 @@ export async function saveIngestionDataToNeon(
           target: ipoStagingRecords.fingerprint,
           set: { providerId, companyName: item.companyName, symbol: item.symbol, isin: item.isin, payload: item, lastSeenAt: fetchedAt },
         });
-        if (existingIpo) {
-          await db.update(ipos).set({ isArchived: true, updatedAt: fetchedAt }).where(eq(ipos.id, existingIpo.id));
-        }
         continue;
       }
       const retentionDate = item.dates.listingDate ?? existingDates?.listingDate;
@@ -340,8 +240,16 @@ export async function saveIngestionDataToNeon(
 
       // 1. Field-level non-destructive merge of IPO core fields
       // Keep the first canonical slug stable when a provider changes its slug.
-      if (existingIpo?.slug && (existingIpo.isin === item.isin || existingIpo.symbol === item.symbol)) {
+      if (existingIpo) {
         item.slug = existingIpo.slug;
+        item.companyName = existingIpo.companyName;
+        item.category = existingIpo.category;
+        item.symbol = existingIpo.symbol ?? item.symbol;
+        item.isin = existingIpo.isin ?? item.isin;
+        // The lifecycle job owns the transition for an existing IPO.
+        if (item.status === 'LISTED') item.status = existingIpo.status;
+      } else if (item.status === 'LISTED' && item.dates.listingDate && isBeforeListing(fetchedAt, item.dates.listingDate)) {
+        item.status = 'CLOSED';
       }
       const mergedIpo = mergeIpoRecord(existingIpo, item);
       mergedIpo.isArchived = false;
@@ -429,7 +337,7 @@ export async function saveIngestionDataToNeon(
             currentGainPct: mergedIpo.currentGainPct,
             listingGainPct: mergedIpo.listingGainPct,
             category: mergedIpo.category,
-            status: mergedIpo.status,
+            status: sql`CASE WHEN ${ipos.status} = 'LISTED' THEN ${ipos.status} ELSE EXCLUDED.status END`,
             priceBandMin: mergedIpo.priceBandMin,
             priceBandMax: mergedIpo.priceBandMax,
             lotSize: mergedIpo.lotSize,
@@ -451,8 +359,6 @@ export async function saveIngestionDataToNeon(
             officialWebsite: mergedIpo.officialWebsite,
             logoAttemptedAt: mergedIpo.logoAttemptedAt,
             logoStatus: mergedIpo.logoStatus,
-            lastPreListingRumor: mergedIpo.lastPreListingRumor,
-            lastPreListingRumorAt: mergedIpo.lastPreListingRumorAt,
             description: mergedIpo.description,
             strengths: mergedIpo.strengths,
             risks: mergedIpo.risks,
@@ -510,7 +416,7 @@ export async function saveIngestionDataToNeon(
       }
 
       const listedDate = mergedDates.listingDate ?? undefined;
-      if (item.currentPrice && listedDate && listedDate <= asOfDate) {
+      if (item.currentPrice && listedDate && (listedDate < asOfDate || (listedDate === asOfDate && getISTTimeString(fetchedAt) >= '11:30'))) {
         marketQuotes.set(upsertedIpo.id, { ltp: item.currentPrice, lastUpdated: fetchedAt.toISOString(), source: providerName });
       }
     }
@@ -519,23 +425,52 @@ export async function saveIngestionDataToNeon(
     // as a unique fallback. Ambiguous names are intentionally left untouched.
     const catalogRows = await db.select({
       id: ipos.id, slug: ipos.slug, companyName: ipos.companyName, symbol: ipos.symbol, isin: ipos.isin,
-      status: ipos.status, isArchived: ipos.isArchived, listingDate: ipoDates.listingDate,
+      status: ipos.status, category: ipos.category, priceBandMax: ipos.priceBandMax, lotSize: ipos.lotSize,
+      issueSizeCrores: ipos.issueSizeCrores, listingDate: ipoDates.listingDate,
       offerStartDate: ipoDates.offerStartDate, offerEndDate: ipoDates.offerEndDate,
-    }).from(ipos).leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id));
+    }).from(ipos).leftJoin(ipoDates, eq(ipoDates.ipoId, ipos.id)).where(eq(ipos.isArchived, false));
 
-    for (const gmp of gmpData) {
-      const matches = catalogRows.filter((row) => !row.isArchived && matchesProviderIdentity(gmp, row));
-      if (matches.length !== 1) continue;
-      const target = matches[0];
-      const listingDate = target.listingDate ? String(target.listingDate) : undefined;
-      if (!['UPCOMING', 'OPEN', 'CLOSED'].includes(target.status) ||
-          (listingDate && listingDate <= asOfDate) || !isBeforeListing(fetchedAt, listingDate) ||
-          !isBeforeListing(gmp.sourceTimestamp, listingDate)) continue;
+    // Re-evaluate unresolved observations after catalog enrichment without calling the source again.
+    if (ipoList.length) await db.delete(ipoStagingRecords).where(and(
+      eq(ipoStagingRecords.reason, PENDING_GMP),
+      sql`${ipoStagingRecords.lastSeenAt} < ${new Date(fetchedAt.getTime() - 7 * 86_400_000).toISOString()}::timestamptz`,
+    ));
+    const pending = ipoList.length ? await db.select({
+      id: ipoStagingRecords.id, payload: ipoStagingRecords.payload, seen: ipoStagingRecords.lastSeenAt,
+      sourceId: dataSources.id,
+    }).from(ipoStagingRecords).innerJoin(dataSources, eq(dataSources.providerName, ipoStagingRecords.providerId))
+      .where(and(eq(ipoStagingRecords.reason, PENDING_GMP), sql`${ipoStagingRecords.lastSeenAt} >= ${new Date(fetchedAt.getTime() - 7 * 86_400_000).toISOString()}::timestamptz`))
+      .orderBy(desc(ipoStagingRecords.lastSeenAt)).limit(500) : [];
+    const observations = [
+      ...gmpData.map((gmp) => ({ gmp, observedAt: fetchedAt, sourceId: dataSourceId, pendingId: undefined as string | undefined })),
+      ...pending.map((row) => {
+        const gmp = row.payload as NormalizedGmpPayload;
+        return { gmp: { ...gmp, sourceTimestamp: new Date(gmp.sourceTimestamp) }, observedAt: row.seen, sourceId: row.sourceId, pendingId: row.id };
+      }),
+    ];
 
+    for (const { gmp, observedAt, sourceId, pendingId } of observations) {
       const validation = validateGmpPayload(gmp);
       if (!validation.isValid || !validation.data) continue;
+      const { match: target } = resolveIpoMatch(gmp, catalogRows);
+      const snapshotDate = getISTDateString(observedAt);
+      if (!target) {
+        if (!pendingId) await db.insert(ipoStagingRecords).values({
+          fingerprint: `gmp:${providerId}:${gmp.companySlug.slice(0, 250)}:${snapshotDate}`,
+          providerId, companyName: (gmp.companyName || gmp.companySlug).slice(0, 255),
+          reason: PENDING_GMP, payload: gmp, lastSeenAt: observedAt,
+        }).onConflictDoUpdate({
+          target: ipoStagingRecords.fingerprint, set: { payload: gmp, lastSeenAt: observedAt },
+          setWhere: sql`(${ipoStagingRecords.payload}->>'sourceTimestamp')::timestamptz <= ${gmp.sourceTimestamp.toISOString()}::timestamptz`,
+        });
+        continue;
+      }
+      const listingDate = target.listingDate ?? undefined;
+      if (target.status === 'LISTED' || !isBeforeListing(new Date(), listingDate) ||
+          !isBeforeListing(observedAt, listingDate) || !isBeforeListing(gmp.sourceTimestamp, listingDate)) continue;
+
       const [latest] = await db.select().from(ipoGmpHistory)
-        .where(and(eq(ipoGmpHistory.ipoId, target.id), eq(ipoGmpHistory.snapshotDateIst, asOfDate)))
+        .where(and(eq(ipoGmpHistory.ipoId, target.id), eq(ipoGmpHistory.snapshotDateIst, snapshotDate)))
         .orderBy(desc(ipoGmpHistory.sourceTimestamp)).limit(1);
       const sourceTime = validation.data.sourceTimestamp.getTime();
       if (latest?.sourceTimestamp && sourceTime < latest.sourceTimestamp.getTime()) continue;
@@ -544,38 +479,38 @@ export async function saveIngestionDataToNeon(
 
       const merged = mergeGmpSnapshot(latest, validation.data);
       await db.insert(ipoGmpHistory).values({
-        ipoId: target.id, snapshotDateIst: asOfDate, dataSourceId,
+        ipoId: target.id, snapshotDateIst: snapshotDate, dataSourceId: sourceId,
         gmpAmount: merged.gmpAmount,
         gmpPercentage: merged.gmpPercentage,
         estimatedListingPrice: merged.estimatedListingPrice,
         sourceTimestamp: validation.data.sourceTimestamp,
-        fetchedTimestamp: fetchedAt,
+        fetchedTimestamp: observedAt,
         verificationStatus: 'PROVISIONAL',
       }).onConflictDoUpdate({
         target: [ipoGmpHistory.ipoId, ipoGmpHistory.snapshotDateIst],
         set: {
-          dataSourceId,
+          dataSourceId: sourceId,
           gmpAmount: merged.gmpAmount,
           gmpPercentage: merged.gmpPercentage,
           estimatedListingPrice: merged.estimatedListingPrice,
           sourceTimestamp: validation.data.sourceTimestamp,
-          fetchedTimestamp: fetchedAt,
+          fetchedTimestamp: observedAt,
           verificationStatus: 'PROVISIONAL',
         },
         setWhere: sql`EXCLUDED.source_timestamp > ${ipoGmpHistory.sourceTimestamp}
           OR (EXCLUDED.source_timestamp = ${ipoGmpHistory.sourceTimestamp}
             AND EXCLUDED.fetched_timestamp > ${ipoGmpHistory.fetchedTimestamp})`,
       });
+      if (pendingId) await db.delete(ipoStagingRecords).where(and(eq(ipoStagingRecords.id, pendingId), eq(ipoStagingRecords.lastSeenAt, observedAt)));
       savedIposCount++;
     }
 
     for (const sub of subscriptionData) {
-      const matches = catalogRows.filter((row) => !row.isArchived && matchesProviderIdentity(sub, row));
-      if (matches.length !== 1) continue;
-      const target = matches[0];
+      const { match: target } = resolveIpoMatch(sub, catalogRows);
+      if (!target) continue;
       const openDate = target.offerStartDate ? String(target.offerStartDate) : undefined;
       const closeDate = target.offerEndDate ? String(target.offerEndDate) : undefined;
-      if (!isSubscriptionOfferOpen(target.status, openDate, closeDate, asOfDate, getISTTimeString(fetchedAt))) continue;
+      if (!isSubscriptionOfferOpen(target.status, openDate, closeDate, asOfDate, getISTTimeString(fetchedAt)) || !isSubscriptionOfferOpen(target.status, openDate, closeDate, getISTDateString(), getISTTimeString())) continue;
 
       const validation = validateSubscriptionPayload(sub);
       if (!validation.isValid || !validation.data) continue;

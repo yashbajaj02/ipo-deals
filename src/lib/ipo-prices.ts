@@ -21,18 +21,37 @@ export function formatPriceReturn(price?: number, maxPrice?: number) {
 }
 
 export function lastPreListingGmp(ipo: IpoItem) {
-  const finalAmount = ipo.listing?.finalGmp;
-  const amount = finalAmount ?? ipo.lastPreListingRumor ?? ipo.gmp?.amount;
-  const issuePrice = ipo.listing?.issuePrice ?? ipo.issuePrice ?? ipo.priceBandMax;
-  const percentage = finalAmount != null && issuePrice && issuePrice > 0
-    ? finalAmount / issuePrice * 100
-    : amount === ipo.gmp?.amount ? ipo.gmp?.percentage : issuePrice && issuePrice > 0 && amount != null ? amount / issuePrice * 100 : undefined;
+  const historyIsNewer = Boolean(ipo.gmp?.sourceTimestamp && ipo.lastPreListingRumorAt &&
+    Date.parse(ipo.gmp.sourceTimestamp) > Date.parse(ipo.lastPreListingRumorAt));
+  const frozenAmount = historyIsNewer ? undefined :
+    ipo.lastPreListingRumor ?? (ipo.gmp ? undefined : ipo.listing?.finalGmp);
+  const amount = frozenAmount ?? ipo.gmp?.amount;
+  const price = ipo.priceBandMax ?? ipo.listing?.issuePrice ?? ipo.issuePrice;
+  const percentage = frozenAmount == null ? ipo.gmp?.percentage :
+    price && price > 0 ? frozenAmount / price * 100 : undefined;
   return { amount, percentage };
 }
 
-// The IPO special pre-open price-discovery session starts at 09:00 IST.
+export function formatLastPreListingGmp(ipo: IpoItem) {
+  const { amount, percentage } = lastPreListingGmp(ipo);
+  if (amount == null) return '—';
+  return `₹${amount}${percentage == null ? '' : ` (${percentage > 0 ? '+' : ''}${percentage.toFixed(1)}%)`}`;
+}
+
+export function formatOverallSubscription(ipo: IpoItem) {
+  const total = ipo.subscription?.total;
+  if (total != null && Number.isFinite(total) && total >= 0) return `${total}x`;
+  if (ipo.status === 'UPCOMING') return 'Not open';
+  if (ipo.status === 'OPEN') return 'Awaiting feed';
+  return 'Not reported';
+}
+
+export function hasListingStarted(listingDate: string | undefined, today: string, time: string): boolean {
+  return Boolean(listingDate && (listingDate < today || (listingDate === today && time >= '10:00')));
+}
+
 export function isBeforeListing(timestamp: Date, listingDate?: string): boolean {
-  return !listingDate || timestamp.getTime() < new Date(`${listingDate}T09:00:00+05:30`).getTime();
+  return !listingDate || timestamp.getTime() < new Date(`${listingDate}T10:00:00+05:30`).getTime();
 }
 
 /** Listing quote dispatch is allowed from 10:05 through the 10:15 IST minute. */
