@@ -9,7 +9,7 @@ import { usageTracker } from '@/lib/ingestion/usage-tracker';
 // Groq's live catalog has no Compound model; GPT-OSS 20B supports browser_search.
 const GEMINI_MODEL = 'gemini-2.5-flash';
 const GROQ_MODEL = 'openai/gpt-oss-20b';
-export const RESEARCH_PIPELINE_VERSION = 'g25flash>oss20b-browser>tavily-v10';
+export const RESEARCH_PIPELINE_VERSION = 'g25flash>oss20b-browser>tavily-v11';
 let groqKeyCooldownUntil = 0;
 
 function nextIstanbulQuotaReset(): Date {
@@ -51,6 +51,7 @@ export interface EnrichmentContext {
   ofsCrores?: number | null;
   listingExchange?: string | null;
   registrar?: string | null;
+  officialWebsite?: string | null;
 }
 
 export interface EnrichmentResult {
@@ -312,7 +313,7 @@ export function validateGeminiOutput(text: string, sourceText: string, sourceRet
 async function requestGroqFallback(
   missing: string[],
   sourceContext: string,
-): Promise<{ text?: string; issue?: Record<string, { value: string; approximate: boolean }>; sources: ResearchSource[]; rhpUrl?: string; drhpUrl?: string; model: string; keyIndex: number; error?: string } | null> {
+): Promise<{ text?: string; issue?: Record<string, { value: string; approximate: boolean }>; strengths?: string[]; risks?: string[]; officialDomain?: string; sources: ResearchSource[]; rhpUrl?: string; drhpUrl?: string; model: string; keyIndex: number; error?: string } | null> {
   if (!missing.length) return null;
   const boundedContext = sourceContext.length > 4_000
     ? `${sourceContext.slice(0, 2_000)}\n[Middle context shortened.]\n${sourceContext.slice(-2_000)}`
@@ -320,7 +321,7 @@ async function requestGroqFallback(
   const companyName = boundedContext.match(/^Company name:\s*(.+)$/im)?.[1]?.trim() || boundedContext.split('\n')[0];
   const keys = [process.env.GROQ_API_KEY].filter((key): key is string => Boolean(key));
   let lastError = 'Groq returned no research';
-  const collected: { text?: string; issue: Record<string, { value: string; approximate: boolean }>; sources: ResearchSource[]; rhpUrl?: string; drhpUrl?: string; keyIndex: number } = {
+  const collected: { text?: string; issue: Record<string, { value: string; approximate: boolean }>; strengths?: string[]; risks?: string[]; officialDomain?: string; sources: ResearchSource[]; rhpUrl?: string; drhpUrl?: string; keyIndex: number } = {
     issue: {}, sources: [], keyIndex: 0,
   };
   for (let index = 0; index < keys.length; index++) {
@@ -361,7 +362,7 @@ async function requestGroqFallback(
           tool_choice: 'required',
           tools: [{ type: 'browser_search' }],
           messages: [
-            { role: 'user', content: `Search for ${companyName}; confirm the exact issuer from official sources. Return JSON only: {"text":"3–4 sentence factual company profile","issue":{"field":{"value":"...","approximate":true}},"sources":[{"title":"...","url":"https://..."}],"rhpUrl":"...","drhpUrl":"..."}. Fill only facts supported by the retrieved official company profile or offer document. Missing issue fields: ${missing.filter((field) => field !== 'text').join(', ')}. Use only exact source URLs returned by browser search; omit unknowns and recommendations.` },
+            { role: 'user', content: `Search for ${companyName}; confirm the exact issuer from official sources. Return one JSON object: {"text":"3–4 sentence factual company profile","strengths":["verified fact"],"risks":["verified fact"],"official_domain":"verified issuer domain or null","issue":{"field":{"value":"...","approximate":true}},"sources":[{"title":"...","url":"https://..."}],"rhpUrl":"...","drhpUrl":"..."}. Fill only facts supported by retrieved sources. Missing issue fields: ${missing.filter((field) => field !== 'text').join(', ')}. Use only exact source URLs returned by browser search; omit unknowns and recommendations.` },
           ],
         }),
       });
@@ -380,9 +381,20 @@ async function requestGroqFallback(
       const parsed = parseJsonObject(content);
       const message = payload?.choices?.[0]?.message as Record<string, unknown>;
       const searchSources = readGroqSearchSources(message);
+      const facts = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length >= 12 && item.trim().length <= 300).slice(0, 6).map((item) => item.trim()) : [];
+      let officialDomain: string | undefined;
+      if (typeof parsed?.official_domain === 'string') {
+        try {
+          const domain = new URL(parsed.official_domain.startsWith('http') ? parsed.official_domain : `https://${parsed.official_domain}`).hostname.toLowerCase().replace(/^www\./, '');
+          if (searchSources.some((source) => new URL(source.url).hostname.toLowerCase().replace(/^www\./, '') === domain)) officialDomain = `https://${domain}`;
+        } catch { /* Unverified domain claim: ignore it. */ }
+      }
       const candidate = {
         text: typeof parsed?.text === 'string' ? parsed.text.trim() : groqSummaryText(content),
         issue: readIssueResearch(parsed?.issue, true),
+        strengths: facts(parsed?.strengths),
+        risks: facts(parsed?.risks),
+        officialDomain,
         // Only accept URLs actually returned by the browser-search tool. A
         // model-generated JSON URL alone is not evidence that it was visited.
         sources: searchSources,
@@ -402,6 +414,9 @@ async function requestGroqFallback(
       }));
       collected.text ||= candidate.text;
       collected.issue = { ...candidate.issue, ...collected.issue };
+      collected.strengths ||= candidate.strengths;
+      collected.risks ||= candidate.risks;
+      collected.officialDomain ||= candidate.officialDomain;
       collected.sources = [...new Map([...collected.sources, ...candidate.sources].map((source) => [source.url, source])).values()];
       collected.rhpUrl ||= candidate.rhpUrl;
       collected.drhpUrl ||= candidate.drhpUrl;
@@ -490,6 +505,10 @@ export async function generateGeminiAbout(
         aiSourceHash: ipos.aiSourceHash,
         aiModelVersion: ipos.aiModelVersion,
         aiGeneratedAt: ipos.aiGeneratedAt,
+        strengths: ipos.strengths,
+        risks: ipos.risks,
+        officialWebsite: ipos.officialWebsite,
+        logoUrl: ipos.logoUrl,
       })
       .from(ipos)
       .where(eq(ipos.id, ipoId))
@@ -541,7 +560,7 @@ export async function generateGeminiAbout(
     .join('\n');
 
   const systemInstruction = `You are a factual business description assistant for an IPO information platform.
-Return plain JSON with keys "text" and "issue". "text" is a concise 3–4 sentence company profile that includes its sector and core business only when supported by retrieved sources, or an empty string if evidence is insufficient.
+Return one JSON object with keys "text", "strengths", "risks", "official_domain", and "issue". "text" is a concise 3–4 sentence company profile that includes its sector and core business only when supported by retrieved sources, or an empty string if evidence is insufficient. Strengths and risks are arrays of concise source-supported facts, empty when evidence is insufficient. "official_domain" is only the exact issuer domain returned by search, otherwise null.
 "issue" is an object. Its allowed keys are ${issueResearchFields.join(', ')}. Each value is an object with a "value" string including the appropriate units.
 Fill an issue field only when evidence explicitly supports it for this IPO. Never substitute an anchor price or price-band cap for the final issue price.
 Use face value per share, lot size in shares, and offer amounts in rupees or INR crore as appropriate. State "Not applicable" for a fresh issue only if the prospectus says so. Omit fields without evidence.
@@ -563,6 +582,9 @@ CRITICAL GROUNDING RULES:
 
   let geminiError: string | undefined;
   let geminiIssue = {};
+  let geminiStrengths: string[] = [];
+  let geminiRisks: string[] = [];
+  let geminiOfficialDomain: string | undefined;
   let geminiText = '';
   let geminiSources: ResearchSource[] = [];
   const geminiReserved = apiKey
@@ -628,6 +650,22 @@ CRITICAL GROUNDING RULES:
       const structured = parseJsonObject(cleanGenerated);
       if (!structured) throw new Error('Gemini returned invalid JSON');
       if (typeof structured.text === 'string') researchedText = structured.text.trim();
+      const toFacts = (value: unknown) => Array.isArray(value)
+        ? value.filter((item): item is string => typeof item === 'string' && item.trim().length >= 12 && item.trim().length <= 300).slice(0, 6).map((item) => item.trim())
+        : [];
+      const candidateStrengths = toFacts(structured.strengths);
+      const candidateRisks = toFacts(structured.risks);
+      const candidateDomain = typeof structured.official_domain === 'string' ? structured.official_domain.trim() : '';
+      if (sources.length) {
+        geminiStrengths = candidateStrengths;
+        geminiRisks = candidateRisks;
+        if (candidateDomain) {
+          try {
+            const domain = new URL(candidateDomain.startsWith('http') ? candidateDomain : `https://${candidateDomain}`).hostname.toLowerCase().replace(/^www\./, '');
+            if (sources.some((source) => new URL(source.url).hostname.toLowerCase().replace(/^www\./, '') === domain)) geminiOfficialDomain = `https://${domain}`;
+          } catch { /* Ignore malformed or unverified domain claims. */ }
+        }
+      }
       if (sources.some(isOfficialOfferDocument)) issue = readIssueResearch(structured.issue, false);
     } catch {
       researchedText = cleanGenerated;
@@ -681,13 +719,17 @@ CRITICAL GROUNDING RULES:
   const acceptedGroqIssue = groqResult?.sources.some(isOfficialOfferDocument)
     ? Object.fromEntries(Object.entries(groqResult.issue ?? {}).filter(([field]) => missing.includes(field as typeof missing[number]))) as typeof mergedIssue
     : {};
+  const acceptedGroqSources = Boolean(groqResult?.sources.length);
+  const finalStrengths = geminiStrengths.length ? geminiStrengths : acceptedGroqSources ? groqResult?.strengths ?? [] : [];
+  const finalRisks = geminiRisks.length ? geminiRisks : acceptedGroqSources ? groqResult?.risks ?? [] : [];
+  const finalOfficialDomain = geminiOfficialDomain || (acceptedGroqSources ? groqResult?.officialDomain : undefined);
   const finalIssue = { ...mergedIssue, ...acceptedGroqIssue };
   // Keep previously confirmed facts authoritative over any fallback output.
   for (const [field, value] of Object.entries(previousResearch.issue ?? {})) {
     if (!value.approximate) finalIssue[field as keyof typeof finalIssue] = value;
   }
   const combinedSources = [...new Map([...(previousResearch.sources ?? []), ...geminiSources, ...(groqResult?.sources ?? []), ...(tavilyText ? tavilyResult?.sources ?? [] : [])].map((source) => [source.url, source])).values()];
-  const hasNewData = Boolean(geminiText || Object.keys(geminiIssue).length || groqText || tavilyText || Object.keys(acceptedGroqIssue).length);
+  const hasNewData = Boolean(geminiText || Object.keys(geminiIssue).length || finalStrengths.length || finalRisks.length || finalOfficialDomain || groqText || tavilyText || Object.keys(acceptedGroqIssue).length);
   const staleUnsupportedApproximateFields = Boolean(isDatabaseConfigured()) &&
     Object.keys(readResearchSummary((await db.select({ aiDescription: ipos.aiDescription }).from(ipos).where(eq(ipos.id, ipoId)).limit(1))[0]?.aiDescription).issue ?? {}).length !== Object.keys(finalIssue).length;
   if (hasNewData || staleUnsupportedApproximateFields) {
@@ -709,6 +751,9 @@ CRITICAL GROUNDING RULES:
         aiSourceHash: sourceHash,
         aiGeneratedAt: now,
         aiModelVersion: RESEARCH_PIPELINE_VERSION.slice(0, 50),
+        ...(finalStrengths.length && !(Array.isArray(ctx.strengths) && ctx.strengths.length) ? { strengths: finalStrengths } : {}),
+        ...(finalRisks.length && !(Array.isArray(ctx.risks) && ctx.risks.length) ? { risks: finalRisks } : {}),
+        ...(finalOfficialDomain && !ctx.officialWebsite ? { officialWebsite: finalOfficialDomain } : {}),
         ...(groqResult?.rhpUrl && !ctx.rhpUrl && groqResult.sources.some((source) => source.url === groqResult.rhpUrl && isOfficialOfferDocument(source)) ? { rhpUrl: groqResult.rhpUrl } : {}),
         ...(groqResult?.drhpUrl && !ctx.drhpUrl && groqResult.sources.some((source) => source.url === groqResult.drhpUrl && isOfficialOfferDocument(source)) ? { drhpUrl: groqResult.drhpUrl } : {}),
       }).where(eq(ipos.id, ipoId));
@@ -718,11 +763,17 @@ CRITICAL GROUNDING RULES:
   if (finalText || Object.keys(finalIssue).length) {
     return { aiDescription: finalText ?? null, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: now, status: 'FALLBACK_INSUFFICIENT', error: geminiError };
   }
-  if (isDatabaseConfigured()) {
-    // Persist the failed attempt timestamp so repeated manual/scheduled
-    // invocations cannot spend more provider calls on this IPO the same day.
-    await db.update(ipos).set({ aiSourceHash: sourceHash, aiGeneratedAt: now, aiModelVersion: RESEARCH_PIPELINE_VERSION.slice(0, 50) }).where(eq(ipos.id, ipoId));
-  }
   const providerErrors = [geminiError, groqResult?.error, tavilyResult?.error].filter(Boolean);
+  const blockedOnlyByQuota = providerErrors.length > 0 && providerErrors.every((error) =>
+    /quota|pacing gate|daily or rate quota is unavailable|cooling down/i.test(error || ''),
+  );
+  if (isDatabaseConfigured()) {
+    // Only persist an attempt after a provider was actually tried. A quota
+    // gate is not a research attempt; leave this IPO eligible for the next
+    // scheduled slot after provider capacity becomes available.
+    if (!blockedOnlyByQuota) {
+      await db.update(ipos).set({ aiSourceHash: sourceHash, aiGeneratedAt: now, aiModelVersion: RESEARCH_PIPELINE_VERSION.slice(0, 50) }).where(eq(ipos.id, ipoId));
+    }
+  }
   return { aiDescription: null, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: now, status: 'FALLBACK_ERROR', error: providerErrors.join(' | ') || 'No provider returned verifiable research' };
 }

@@ -4,6 +4,43 @@ import { ipoDates, ipos, ingestionLogs } from '@/db/schema';
 import { isCanonicalIpo } from '@/lib/ingestion/canonical';
 import { readResearchSummary } from '@/lib/data/research-summary';
 import { generateGeminiAbout, RESEARCH_PIPELINE_VERSION } from './gemini-enrichment';
+import { refreshNextIpoLogo } from '@/lib/ingestion/logo';
+
+const MAX_RESEARCH_IPOS_PER_RUN = 3;
+const IPO_RESEARCH_PAUSE_MS = 3_000;
+
+function hasValue(value: unknown): boolean {
+  return value != null && String(value).trim() !== '';
+}
+
+function isStaticResearchComplete(row: {
+  aiDescription: string | null;
+  strengths: unknown;
+  risks: unknown;
+  faceValue: unknown;
+  freshIssueCrores: unknown;
+  ofsCrores: unknown;
+  listingExchange: string | null;
+  registrar: string | null;
+  officialWebsite: string | null;
+  logoUrl: string | null;
+}): boolean {
+  const summary = readResearchSummary(row.aiDescription);
+  const fieldCached = (dbValue: unknown, researchValue?: { value: string }) => hasValue(dbValue) || hasValue(researchValue?.value);
+  return Boolean(summary.text && summary.sources?.length) &&
+    Array.isArray(row.strengths) && row.strengths.length > 0 &&
+    Array.isArray(row.risks) && row.risks.length > 0 &&
+    fieldCached(row.faceValue, summary.issue?.faceValue) &&
+    fieldCached(row.freshIssueCrores, summary.issue?.freshIssue) &&
+    fieldCached(row.ofsCrores, summary.issue?.offerForSale) &&
+    fieldCached(row.listingExchange, summary.issue?.listingExchange) &&
+    fieldCached(row.registrar, summary.issue?.registrar) &&
+    hasValue(row.officialWebsite) && hasValue(row.logoUrl);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function istDay(value: Date | null | undefined): string | null {
   if (!value || Number.isNaN(value.getTime())) return null;
@@ -21,9 +58,9 @@ function isWithinVisiblePastWindow(listingDate: string | null | undefined, asOfD
 }
 
 /**
- * Process at most one canonical IPO per invocation. The Worker calls this in
- * ten-minute slots; the durable Neon quota gate independently enforces the
- * per-provider 65-second spacing across concurrent isolates.
+ * Process up to three incomplete canonical IPOs per invocation. The Worker
+ * calls this in ten-minute slots; the durable Neon quota gate independently
+ * enforces provider spacing across concurrent isolates.
  */
 export async function refreshCompanyResearch(options?: { slug?: string }) {
   const result = { generated: 0, cached: 0, insufficient: 0, failed: 0, deferred: 0, error: '', errors: [] as string[] };
@@ -37,6 +74,8 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
     status: ipos.status,
     listingDate: ipoDates.listingDate,
     aiDescription: ipos.aiDescription,
+    logoUrl: ipos.logoUrl,
+    officialWebsite: ipos.officialWebsite,
     aiGeneratedAt: ipos.aiGeneratedAt,
     aiModelVersion: ipos.aiModelVersion,
     slug: ipos.slug,
@@ -72,14 +111,10 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
   // summary with at least one validated HTTPS source is permanently cached.
   const today = istDay(new Date());
   const missing = rows.filter((row) => {
-    const needsOverview = !readResearchSummary(row.aiDescription).sources?.length;
-    const needsVerifiedOffer = Boolean(row.rhpUrl || row.drhpUrl) &&
-      [row.faceValue, row.freshIssueCrores, row.ofsCrores, row.listingExchange, row.registrar]
-        .some((value) => value == null || value === '');
     const pipelineChanged = row.aiModelVersion !== RESEARCH_PIPELINE_VERSION;
     const visibleInApp = row.status !== 'LISTED' || isWithinVisiblePastWindow(row.listingDate, today || '');
     return visibleInApp && isCanonicalIpo(row) && (!options?.slug || row.slug === options.slug) &&
-    (needsOverview || (needsVerifiedOffer && row.aiModelVersion !== RESEARCH_PIPELINE_VERSION)) &&
+    !isStaticResearchComplete(row) &&
     // A model-pipeline change makes a same-day failed attempt eligible once
     // under the new model. After that attempt records the current version,
     // failed/insufficient rows wait until the next IST day instead of looping.
@@ -93,53 +128,63 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
 
   missing.sort((a, b) => Number(b.category === 'MAINBOARD') - Number(a.category === 'MAINBOARD'));
   const slot = Math.floor(Date.now() / (10 * 60 * 1000));
-  const company = missing[slot % missing.length];
-  result.deferred = missing.length - 1;
+  const startIndex = slot % missing.length;
+  const candidates = Array.from({ length: Math.min(MAX_RESEARCH_IPOS_PER_RUN, missing.length) }, (_, index) => missing[(startIndex + index) % missing.length]);
+  result.deferred = missing.length - candidates.length;
 
-  const summary = await generateGeminiAbout(company.id, {
-    companyName: company.companyName,
-    category: company.category,
-    description: company.description,
-    strengths: company.strengths,
-    risks: company.risks,
-    slug: company.slug,
-    rhpUrl: company.rhpUrl,
-    drhpUrl: company.drhpUrl,
-    priceBandMin: company.priceBandMin == null ? null : Number(company.priceBandMin),
-    priceBandMax: company.priceBandMax == null ? null : Number(company.priceBandMax),
-    lotSize: company.lotSize,
-    issueSizeCrores: company.issueSizeCrores == null ? null : Number(company.issueSizeCrores),
-    faceValue: company.faceValue == null ? null : Number(company.faceValue),
-    freshIssueCrores: company.freshIssueCrores == null ? null : Number(company.freshIssueCrores),
-    ofsCrores: company.ofsCrores == null ? null : Number(company.ofsCrores),
-    listingExchange: company.listingExchange,
-    registrar: company.registrar,
-  });
-
-  const researchSaved = summary.status === 'GENERATED' && Boolean(summary.aiDescription);
-  const httpStatus = summary.error?.match(/HTTP\s+(\d{3})/i)?.[1];
-  await db.insert(ingestionLogs).values({
-    status: researchSaved ? 'RESEARCH_SAVED' : 'RESEARCH_FAILED',
-    recordsProcessed: researchSaved ? 1 : 0,
-    details: {
-      action: 'ipo_research_outcome',
-      slug: company.slug,
+  for (const [index, company] of candidates.entries()) {
+    if (index > 0) await sleep(IPO_RESEARCH_PAUSE_MS);
+    const summary = await generateGeminiAbout(company.id, {
       companyName: company.companyName,
-      result: summary.status,
-      modelVersion: summary.aiModelVersion,
-      ...(httpStatus ? { httpStatus: Number(httpStatus) } : {}),
-      ...(summary.error ? { error: summary.error.slice(0, 500) } : {}),
-    },
-  });
+      category: company.category,
+      description: company.description,
+      strengths: company.strengths,
+      risks: company.risks,
+      officialWebsite: company.officialWebsite,
+      slug: company.slug,
+      rhpUrl: company.rhpUrl,
+      drhpUrl: company.drhpUrl,
+      priceBandMin: company.priceBandMin == null ? null : Number(company.priceBandMin),
+      priceBandMax: company.priceBandMax == null ? null : Number(company.priceBandMax),
+      lotSize: company.lotSize,
+      issueSizeCrores: company.issueSizeCrores == null ? null : Number(company.issueSizeCrores),
+      faceValue: company.faceValue == null ? null : Number(company.faceValue),
+      freshIssueCrores: company.freshIssueCrores == null ? null : Number(company.freshIssueCrores),
+      ofsCrores: company.ofsCrores == null ? null : Number(company.ofsCrores),
+      listingExchange: company.listingExchange,
+      registrar: company.registrar,
+    });
+    const logoResult = await refreshNextIpoLogo({ slug: company.slug }).catch((error) => ({
+      status: 'error' as const,
+      reason: error instanceof Error ? error.message : 'logo_backfill_failed',
+    }));
 
-  switch (summary.status) {
-    case 'CACHED': result.cached++; break;
-    case 'GENERATED': result.generated++; break;
-    case 'FALLBACK_INSUFFICIENT': result.insufficient++; break;
-    case 'FALLBACK_ERROR':
-      result.failed++;
-      result.errors.push(`${company.slug}: ${summary.error || 'Research failed'}`);
-      break;
+    const researchSaved = summary.status === 'GENERATED' && Boolean(summary.aiDescription);
+    const httpStatus = summary.error?.match(/HTTP\s+(\d{3})/i)?.[1];
+    await db.insert(ingestionLogs).values({
+      status: researchSaved ? 'RESEARCH_SAVED' : 'RESEARCH_FAILED',
+      recordsProcessed: researchSaved ? 1 : 0,
+      details: {
+        action: 'ipo_research_outcome',
+        slug: company.slug,
+        companyName: company.companyName,
+        result: summary.status,
+        logoResult,
+        modelVersion: summary.aiModelVersion,
+        ...(httpStatus ? { httpStatus: Number(httpStatus) } : {}),
+        ...(summary.error ? { error: summary.error.slice(0, 500) } : {}),
+      },
+    });
+
+    switch (summary.status) {
+      case 'CACHED': result.cached++; break;
+      case 'GENERATED': result.generated++; break;
+      case 'FALLBACK_INSUFFICIENT': result.insufficient++; break;
+      case 'FALLBACK_ERROR':
+        result.failed++;
+        result.errors.push(`${company.slug}: ${summary.error || 'Research failed'}`);
+        break;
+    }
   }
   return result;
 }
