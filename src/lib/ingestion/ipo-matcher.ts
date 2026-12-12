@@ -66,15 +66,19 @@ export function readIpoMatchSignals(row: Record<string, unknown>): IpoMatchSigna
       ? new Date(timestamp + 330 * 60_000).toISOString().slice(0, 10)
       : undefined;
   };
-  const numeric = (value: unknown) => Number(String(value ?? '').replace(/[₹,]/g, '').trim()) || undefined;
-  const range = typeof (row.priceRange ?? row.price_band) === 'string'
-    ? String(row.priceRange ?? row.price_band).split(/[-–—]/).at(-1) : undefined;
+  const numeric = (value: unknown) => {
+    const parsed = Number(String(value ?? '').replace(/[₹,]/g, '').replace(/\s*x$/i, '').trim());
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  };
+  const rangeValue = row.priceRange ?? row.price_range ?? row.price_band;
+  const range = typeof rangeValue === 'string'
+    ? rangeValue.split(/[-–—]/).at(-1) : undefined;
   const schedule = Array.isArray(row.schedule) ? row.schedule as Array<{ event?: string; date?: unknown }> : [];
   return {
     category: label.includes('SME') ? 'SME' : label.includes('MAIN') ? 'MAINBOARD' : undefined,
     priceBandMax: numeric(row.price_max ?? row.max_price ?? row.priceBandMax ?? row.maxPrice ?? row.upperPrice ?? row.upper_price ?? price.max ?? price.upper ?? range),
-    offerStartDate: date(row.open_date ?? row.openDate ?? row.startDate ?? row.start_date ?? row.offerStartDate ?? dates.open_date ?? dates.offerStartDate ?? schedule.find((entry) => /open/i.test(entry.event ?? ''))?.date),
-    offerEndDate: date(row.close_date ?? row.closeDate ?? row.endDate ?? row.end_date ?? row.offerEndDate ?? dates.close_date ?? dates.offerEndDate ?? schedule.find((entry) => /clos/i.test(entry.event ?? ''))?.date),
+    offerStartDate: date(row.open_date ?? row.openDate ?? row.startDate ?? row.start_date ?? row.offerStartDate ?? dates.open_date ?? dates.openDate ?? dates.offerStartDate ?? schedule.find((entry) => /open/i.test(entry.event ?? ''))?.date),
+    offerEndDate: date(row.close_date ?? row.closeDate ?? row.endDate ?? row.end_date ?? row.offerEndDate ?? dates.close_date ?? dates.closeDate ?? dates.offerEndDate ?? schedule.find((entry) => /clos/i.test(entry.event ?? ''))?.date),
     lotSize: numeric(row.lot_size ?? row.lotSize ?? row.minQty ?? row.lot),
     issueSizeCrores: numeric(row.issue_size_crores ?? row.issueSizeCrores ?? row.issue_size_cr),
   };

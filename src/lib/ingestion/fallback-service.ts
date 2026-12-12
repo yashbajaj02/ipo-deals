@@ -20,6 +20,8 @@ import { saveMarketQuoteSnapshot } from '@/lib/data/market-quote-snapshot';
 import { getISTTimeString, isSubscriptionOfferOpen } from './offer-window';
 import { getNextIpoAlertsPage } from './page-rotation';
 
+const MAX_SUBSCRIPTION_PAGES_PER_RUN = 2;
+
 export interface QuotaLockoutInfo {
   providerId: string;
   resetAt: Date;
@@ -323,27 +325,74 @@ export class FallbackProviderService {
         if (!openRows.length) {
           detailsMap.ipoAlerts = { status: 'skipped', reason: 'No open IPOs in Neon', page };
         } else {
-          // The free IPO Alerts tier yields one IPO per page. The cursor rotates
-          // over the provider-reported page count while the daily cap gate stays
-          // authoritative.
-          const [iposList, subscriptionData] = await Promise.all([
-            this.ipoAlerts.fetchIpos(page),
-            this.ipoAlerts.fetchSubscriptionPage(page),
-          ]);
-          const totalPages = this.ipoAlerts.getTotalPages(page);
-          const saveResult = await saveIngestionDataToNeon({
-            providerId: this.ipoAlerts.providerId,
-            providerName: this.ipoAlerts.providerName,
-            ipos: iposList,
-            gmpData: [],
-            subscriptionData,
-            fetchedAt,
-          });
+          // The free tier yields one IPO per page. Cover two pages per slot
+          // within the provider's 25/day cap, and persist page one before moving
+          // on so a later failure cannot discard an earlier successful save.
+          const pageResults: Array<Record<string, unknown>> = [];
+          const visitedPages = new Set<number>();
+          let currentPage = page;
+          let totalPages = lastTotalPages;
+          let pageFailure: string | undefined;
 
-          if (!saveResult.savedToDatabase) throw new Error(saveResult.error || 'Subscription data could not be saved to Neon');
-          succeededProviders.push(this.ipoAlerts.providerId);
-          totalRecordsProcessed += saveResult.iposProcessed + saveResult.subscriptionsProcessed;
-          detailsMap.ipoAlerts = { status: iposList.length || subscriptionData.length ? 'success' : 'empty_page', page, totalPages, recordsProcessed: saveResult.iposProcessed, subscriptionCount: saveResult.subscriptionsProcessed };
+          for (let index = 0; index < MAX_SUBSCRIPTION_PAGES_PER_RUN; index++) {
+            visitedPages.add(currentPage);
+            try {
+              const [iposList, subscriptionData] = await Promise.all([
+                this.ipoAlerts.fetchIpos(currentPage),
+                this.ipoAlerts.fetchSubscriptionPage(currentPage),
+              ]);
+              totalPages = this.ipoAlerts.getTotalPages(currentPage);
+              const providerPage = this.ipoAlerts.getSubscriptionPageAudit();
+              const saveResult = await saveIngestionDataToNeon({
+                providerId: this.ipoAlerts.providerId,
+                providerName: this.ipoAlerts.providerName,
+                ipos: iposList,
+                gmpData: [],
+                subscriptionData,
+                fetchedAt,
+              });
+
+              if (!saveResult.savedToDatabase) throw new Error(saveResult.error || 'Subscription data could not be saved to Neon');
+              totalRecordsProcessed += saveResult.iposProcessed + saveResult.subscriptionsProcessed;
+              pageResults.push({
+                page: currentPage,
+                providerReturnedRows: providerPage?.returnedRows ?? 0,
+                normalizedRows: providerPage?.normalizedRows ?? 0,
+                providerRows: providerPage?.rows ?? [],
+                catalogRowsSaved: saveResult.iposProcessed,
+                subscriptionsSaved: saveResult.subscriptionsProcessed,
+                saveOutcomes: saveResult.subscriptionOutcomes ?? [],
+              });
+
+              if (!totalPages || currentPage >= totalPages || index + 1 >= MAX_SUBSCRIPTION_PAGES_PER_RUN) break;
+              const nextPage = getNextIpoAlertsPage(currentPage, totalPages);
+              if (visitedPages.has(nextPage)) break;
+              currentPage = nextPage;
+            } catch (error) {
+              pageFailure = error instanceof Error ? error.message : String(error);
+              if (!pageResults.length) throw error;
+              await recordIngestionFailureLog({
+                providerId: this.ipoAlerts.providerId,
+                providerName: this.ipoAlerts.providerName,
+                error: `Subscription page ${currentPage} failed after ${pageResults.length} page(s) saved: ${pageFailure}`,
+                statusCode: error instanceof ProviderQuotaExceededError ? error.statusCode : 500,
+                rateLimited: error instanceof ProviderQuotaExceededError,
+                attemptedAt: fetchedAt,
+              });
+              failedProviders.push(this.ipoAlerts.providerId);
+              break;
+            }
+          }
+
+          if (pageResults.length) succeededProviders.push(this.ipoAlerts.providerId);
+          detailsMap.ipoAlerts = {
+            status: pageFailure ? 'partial' : pageResults.some((result) => Number(result.providerReturnedRows) > 0) ? 'success' : 'empty_page',
+            page: pageResults.at(-1)?.page ?? page,
+            totalPages,
+            pagesProcessed: pageResults.length,
+            pageResults,
+            ...(pageFailure ? { pageError: pageFailure } : {}),
+          };
         }
       } catch (err) {
         const isRateLimit =

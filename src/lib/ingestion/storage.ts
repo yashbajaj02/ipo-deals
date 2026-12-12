@@ -102,6 +102,8 @@ export interface StorageSaveResult {
   iposProcessed: number;
   gmpProcessed: number;
   subscriptionsProcessed: number;
+  gmpOutcomes?: Array<Record<string, unknown>>;
+  subscriptionOutcomes?: Array<Record<string, unknown>>;
   dataSourceId?: string;
   error?: string;
 }
@@ -150,6 +152,10 @@ export async function saveIngestionDataToNeon(
     const dataSourceId = dataSourceRow.id;
     const validationIssues: Array<{ slug: string; warnings: string[]; errors: string[] }> = [];
     let savedIposCount = 0;
+    let savedGmpCount = 0;
+    let savedSubscriptionsCount = 0;
+    const gmpOutcomes: Array<Record<string, unknown>> = [];
+    const subscriptionOutcomes: Array<Record<string, unknown>> = [];
     const asOfDate = getISTDateString(fetchedAt);
     const listingCutoff = getDaysPriorIST(asOfDate, LISTED_IPO_RETENTION_DAYS);
     const marketQuotes = new Map<string, IpoMarketQuote>();
@@ -451,8 +457,13 @@ export async function saveIngestionDataToNeon(
 
     for (const { gmp, observedAt, sourceId, pendingId } of observations) {
       const validation = validateGmpPayload(gmp);
-      if (!validation.isValid || !validation.data) continue;
-      const { match: target } = resolveIpoMatch(gmp, catalogRows);
+      const rowIdentity = { companyName: gmp.companyName || gmp.companySlug, providerSlug: gmp.companySlug };
+      if (!validation.isValid || !validation.data) {
+        gmpOutcomes.push({ ...rowIdentity, outcome: 'invalid', reason: validation.errors.join('; ') || 'GMP validation failed' });
+        continue;
+      }
+      const resolution = resolveIpoMatch(gmp, catalogRows);
+      const target = resolution.match;
       const snapshotDate = getISTDateString(observedAt);
       if (!target) {
         if (!pendingId) await db.insert(ipoStagingRecords).values({
@@ -463,19 +474,29 @@ export async function saveIngestionDataToNeon(
           target: ipoStagingRecords.fingerprint, set: { payload: gmp, lastSeenAt: observedAt },
           setWhere: sql`(${ipoStagingRecords.payload}->>'sourceTimestamp')::timestamptz <= ${gmp.sourceTimestamp.toISOString()}::timestamptz`,
         });
+        gmpOutcomes.push({ ...rowIdentity, outcome: 'unmatched_staged', ambiguous: resolution.ambiguous });
         continue;
       }
       const listingDate = target.listingDate ?? undefined;
       if (target.status === 'LISTED' || !isBeforeListing(new Date(), listingDate) ||
-          !isBeforeListing(observedAt, listingDate) || !isBeforeListing(gmp.sourceTimestamp, listingDate)) continue;
+          !isBeforeListing(observedAt, listingDate) || !isBeforeListing(gmp.sourceTimestamp, listingDate)) {
+        gmpOutcomes.push({ ...rowIdentity, matchedSlug: target.slug, outcome: 'after_listing_boundary' });
+        continue;
+      }
 
       const [latest] = await db.select().from(ipoGmpHistory)
         .where(and(eq(ipoGmpHistory.ipoId, target.id), eq(ipoGmpHistory.snapshotDateIst, snapshotDate)))
         .orderBy(desc(ipoGmpHistory.sourceTimestamp)).limit(1);
       const sourceTime = validation.data.sourceTimestamp.getTime();
-      if (latest?.sourceTimestamp && sourceTime < latest.sourceTimestamp.getTime()) continue;
+      if (latest?.sourceTimestamp && sourceTime < latest.sourceTimestamp.getTime()) {
+        gmpOutcomes.push({ ...rowIdentity, matchedSlug: target.slug, outcome: 'older_than_saved_quote' });
+        continue;
+      }
       if (latest?.sourceTimestamp && sourceTime === latest.sourceTimestamp.getTime() &&
-          Number(latest.gmpAmount) === validation.data.gmpAmount && Number(latest.gmpPercentage) === validation.data.gmpPercentage) continue;
+          Number(latest.gmpAmount) === validation.data.gmpAmount && Number(latest.gmpPercentage) === validation.data.gmpPercentage) {
+        gmpOutcomes.push({ ...rowIdentity, matchedSlug: target.slug, outcome: 'unchanged' });
+        continue;
+      }
 
       const merged = mergeGmpSnapshot(latest, validation.data);
       await db.insert(ipoGmpHistory).values({
@@ -503,20 +524,50 @@ export async function saveIngestionDataToNeon(
       });
       if (pendingId) await db.delete(ipoStagingRecords).where(and(eq(ipoStagingRecords.id, pendingId), eq(ipoStagingRecords.lastSeenAt, observedAt)));
       savedIposCount++;
+      savedGmpCount++;
+      gmpOutcomes.push({
+        ...rowIdentity,
+        matchedSlug: target.slug,
+        outcome: 'saved',
+        amount: merged.gmpAmount,
+        percentage: merged.gmpPercentage,
+        sourceTimestamp: validation.data.sourceTimestamp.toISOString(),
+      });
     }
 
     for (const sub of subscriptionData) {
-      const { match: target } = resolveIpoMatch(sub, catalogRows);
-      if (!target) continue;
+      const rowIdentity = {
+        companyName: sub.companyName || sub.companySlug,
+        providerSlug: sub.companySlug,
+        reportedTotal: sub.totalSubscription,
+        qib: sub.qibSubscription ?? null,
+        nii: sub.niiSubscription ?? null,
+        retail: sub.retailSubscription ?? null,
+      };
+      const resolution = resolveIpoMatch(sub, catalogRows);
+      const target = resolution.match;
+      if (!target) {
+        subscriptionOutcomes.push({ ...rowIdentity, outcome: resolution.ambiguous ? 'ambiguous_match' : 'no_match' });
+        continue;
+      }
       const openDate = target.offerStartDate ? String(target.offerStartDate) : undefined;
       const closeDate = target.offerEndDate ? String(target.offerEndDate) : undefined;
-      if (!isSubscriptionOfferOpen(target.status, openDate, closeDate, asOfDate, getISTTimeString(fetchedAt)) || !isSubscriptionOfferOpen(target.status, openDate, closeDate, getISTDateString(), getISTTimeString())) continue;
+      if (!isSubscriptionOfferOpen(target.status, openDate, closeDate, asOfDate, getISTTimeString(fetchedAt)) || !isSubscriptionOfferOpen(target.status, openDate, closeDate, getISTDateString(), getISTTimeString())) {
+        subscriptionOutcomes.push({ ...rowIdentity, matchedSlug: target.slug, outcome: 'outside_offer_window' });
+        continue;
+      }
 
       const validation = validateSubscriptionPayload(sub);
-      if (!validation.isValid || !validation.data) continue;
+      if (!validation.isValid || !validation.data) {
+        subscriptionOutcomes.push({ ...rowIdentity, matchedSlug: target.slug, outcome: 'invalid', reason: validation.errors.join('; ') || 'Subscription validation failed' });
+        continue;
+      }
       const [latest] = await db.select().from(ipoSubscriptionHistory)
         .where(eq(ipoSubscriptionHistory.ipoId, target.id)).limit(1);
-      if (latest && latest.snapshotTimestamp.getTime() > validation.data.snapshotTimestamp.getTime()) continue;
+      if (latest && latest.snapshotTimestamp.getTime() > validation.data.snapshotTimestamp.getTime()) {
+        subscriptionOutcomes.push({ ...rowIdentity, matchedSlug: target.slug, outcome: 'older_than_saved_snapshot' });
+        continue;
+      }
       const merged = mergeSubscriptionSnapshot(latest, validation.data);
       if (latest && latest.snapshotTimestamp.getTime() === validation.data.snapshotTimestamp.getTime() &&
           Number(latest.totalSubscription) === Number(merged.totalSubscription) &&
@@ -528,7 +579,10 @@ export async function saveIngestionDataToNeon(
           latest.employeeSubscription === merged.employeeSubscription &&
           latest.shareholderSubscription === merged.shareholderSubscription &&
           latest.sharesOffered === merged.sharesOffered &&
-          latest.sharesBid === merged.sharesBid) continue;
+          latest.sharesBid === merged.sharesBid) {
+        subscriptionOutcomes.push({ ...rowIdentity, matchedSlug: target.slug, outcome: 'unchanged' });
+        continue;
+      }
 
       await db.insert(ipoSubscriptionHistory).values({
         ipoId: target.id, dataSourceId,
@@ -564,6 +618,8 @@ export async function saveIngestionDataToNeon(
         setWhere: sql`EXCLUDED.snapshot_timestamp >= ${ipoSubscriptionHistory.snapshotTimestamp}`,
       });
       savedIposCount++;
+      savedSubscriptionsCount++;
+      subscriptionOutcomes.push({ ...rowIdentity, matchedSlug: target.slug, outcome: 'saved' });
     }
 
     await saveMarketQuoteSnapshot(marketQuotes);
@@ -581,6 +637,10 @@ export async function saveIngestionDataToNeon(
         savedIposCount,
         gmpRecordsCount: gmpData.length,
         subscriptionRecordsCount: subscriptionData.length,
+        savedGmpCount,
+        savedSubscriptionsCount,
+        gmpOutcomes: gmpOutcomes.slice(0, 100),
+        subscriptionOutcomes: subscriptionOutcomes.slice(0, 100),
         validationIssuesCount: validationIssues.length,
         validationIssues: validationIssues.slice(0, 50),
       },
@@ -590,8 +650,10 @@ export async function saveIngestionDataToNeon(
     return {
       savedToDatabase: true,
       iposProcessed: savedIposCount,
-      gmpProcessed: gmpData.length,
-      subscriptionsProcessed: subscriptionData.length,
+      gmpProcessed: savedGmpCount,
+      subscriptionsProcessed: savedSubscriptionsCount,
+      gmpOutcomes: gmpOutcomes.slice(0, 100),
+      subscriptionOutcomes: subscriptionOutcomes.slice(0, 100),
       dataSourceId,
     };
   } catch (err) {

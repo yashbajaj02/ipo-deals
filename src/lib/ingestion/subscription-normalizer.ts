@@ -79,6 +79,11 @@ export function normalizeIpoAlertsSubscription(
   const snapshotTimestamp = Number.isNaN(parsedTimestamp.getTime()) ? new Date() : parsedTimestamp;
 
   return {
+    // Subscription feeds sometimes use a consumer-facing name while the
+    // canonical catalog uses the issuer's legal name. Carry the same stable
+    // identifiers and unique price/schedule fingerprint used by the GMP
+    // matcher so those rows can still be linked safely.
+    ...readIpoMatchSignals(item),
     companySlug,
     companyName: companyName || undefined,
     symbol: String(item.symbol || item.ticker || '').trim() || undefined,

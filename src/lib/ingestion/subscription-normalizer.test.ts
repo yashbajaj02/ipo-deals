@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeIpoAlertsSubscription } from './subscription-normalizer.ts';
 import { isSubscriptionOfferOpen } from './offer-window.ts';
+import { resolveIpoMatch } from './ipo-matcher.ts';
 
 test('IPO Alerts documented overall subscription fields normalize for Neon', () => {
   const result = normalizeIpoAlertsSubscription({
@@ -45,6 +46,25 @@ test('IPO Alerts maps category aliases without inventing a total', () => {
   assert.equal(result?.qibSubscription, 0.5);
   assert.equal(result?.niiSubscription, 1.2);
   assert.equal(result?.retailSubscription, 0.8);
+});
+
+test('subscription rows carry a unique price/date fingerprint for legal-name mismatches', () => {
+  const subscription = normalizeIpoAlertsSubscription({
+    name: 'Consumer Brand',
+    price_range: '₹142 - ₹152',
+    open_date: '2026-12-07',
+    close_date: '2026-12-09',
+    board: 'Mainboard',
+    subscription: { timesSubscribed: 1.4 },
+  });
+  assert.equal(subscription?.priceBandMax, 152);
+  assert.equal(subscription?.offerStartDate, '2026-12-07');
+  const match = resolveIpoMatch(subscription!, [{
+    slug: 'gujvictory', companySlug: 'gujvictory', companyName: 'Gujarat Victory Forgings',
+    category: 'MAINBOARD', priceBandMax: 152, offerStartDate: '2026-12-06',
+    offerEndDate: '2026-12-08', lotSize: 98,
+  }]);
+  assert.equal(match.match?.slug, 'gujvictory');
 });
 
 test('IPO Alerts missing bid data stays unavailable instead of inventing a zero', () => {

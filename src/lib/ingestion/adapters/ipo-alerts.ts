@@ -14,6 +14,21 @@ function parseFinancialNumber(value: unknown): number | undefined {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+function objectValue(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function auditNumber(...values: unknown[]): number | null {
+  for (const value of values) {
+    if (value == null || (typeof value === 'string' && !value.trim())) continue;
+    const parsed = Number(String(value).replace(/[₹,]/g, '').replace(/\s*x$/i, '').trim());
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return null;
+}
+
 /**
  * ==============================================================================
  * IPO ALERTS PROVIDER ADAPTER (Active Data Provider)
@@ -31,9 +46,32 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
 
   private readonly rawPages = new Map<number, { expiresAt: number; promise: Promise<Record<string, unknown>[]> }>();
   private readonly totalPagesByPage = new Map<number, number>();
+  private subscriptionPageAudit: {
+    page: number;
+    returnedRows: number;
+    normalizedRows: number;
+    rows: Array<{
+      companyName: string;
+      slug: string;
+      normalized: boolean;
+      reason?: string;
+      totalSubscription: number | null;
+      qibSubscription: number | null;
+      niiSubscription: number | null;
+      retailSubscription: number | null;
+      sharesOffered: number | null;
+      sharesBid: number | null;
+      sourceTimestamp: string | null;
+      categoryFieldsPresent: string[];
+    }>;
+  } | null = null;
 
   getTotalPages(page: number): number {
     return this.totalPagesByPage.get(page) ?? 0;
+  }
+
+  getSubscriptionPageAudit() {
+    return this.subscriptionPageAudit;
   }
 
   private getApiKey(): string | undefined {
@@ -295,8 +333,42 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
   }
 
   async fetchSubscriptionPage(page = 1): Promise<NormalizedSubscriptionPayload[]> {
-    return (await this.fetchRawList(page))
-      .map((item) => normalizeIpoAlertsSubscription(item, this.providerId))
-      .filter((item): item is NormalizedSubscriptionPayload => item !== null);
+    const rawRows = await this.fetchRawList(page);
+    const normalizedRows = rawRows.map((item) => normalizeIpoAlertsSubscription(item, this.providerId));
+    this.subscriptionPageAudit = {
+      page,
+      returnedRows: rawRows.length,
+      normalizedRows: normalizedRows.filter((item): item is NormalizedSubscriptionPayload => item !== null).length,
+      rows: rawRows.map((item, index) => {
+        const name = String(item.name || item.company || item.company_name || item.display_name || 'Unknown IPO').trim();
+        const category = objectValue(item.subscription ?? item.subscriptionData ?? item.subscription_data);
+        const categories = objectValue(category.categories ?? category.categoryBreakdown ?? category.category_breakdown ?? item.categories);
+        const categoryFieldsPresent = Object.entries({
+          qib: [categories.qib, categories.QIB, category.qib, category.qibSubscription, category.qib_subscription, item.qib, item.qibSubscription, item.qib_subscription],
+          nii: [categories.nii, categories.NII, category.nii, category.niiSubscription, category.nii_subscription, item.nii, item.niiSubscription, item.nii_subscription],
+          bnii: [categories.bnii, categories.BNII, category.bnii, category.bniiSubscription, item.bnii],
+          snii: [categories.snii, categories.SNII, category.snii, category.sniiSubscription, item.snii],
+          retail: [categories.retail, categories.Retail, category.retail, category.retailSubscription, category.retail_subscription, item.retail, item.retailSubscription, item.retail_subscription],
+          employee: [categories.employee, category.employee, category.employeeSubscription, item.employee],
+          shareholder: [categories.shareholder, category.shareholder, category.shareholderSubscription, item.shareholder],
+        }).filter(([, values]) => values.some((value) => value != null && value !== '')).map(([name]) => name);
+        const normalized = normalizedRows[index];
+        return {
+          companyName: name.slice(0, 255),
+          slug: this.getSlug(item).slice(0, 255),
+          normalized: normalized !== null,
+          ...(normalized === null ? { reason: 'Missing overall multiple and bid/offered share totals' } : {}),
+          totalSubscription: normalized?.totalSubscription ?? auditNumber(category.timesSubscribed, category.times_subscribed, category.total, category.overall, category.overall_subscription, item.timesSubscribed, item.times_subscribed, item.overall_subscription),
+          qibSubscription: normalized?.qibSubscription ?? auditNumber(categories.qib, categories.QIB, category.qib, category.qib_subscription, item.qib, item.qib_subscription),
+          niiSubscription: normalized?.niiSubscription ?? auditNumber(categories.nii, categories.NII, category.nii, category.nii_subscription, item.nii, item.nii_subscription),
+          retailSubscription: normalized?.retailSubscription ?? auditNumber(categories.retail, categories.Retail, category.retail, category.retail_subscription, item.retail, item.retail_subscription),
+          sharesOffered: normalized?.sharesOffered ?? auditNumber(category.noOfSharesOffered, category.no_of_shares_offered, category.shares_offered, item.noOfSharesOffered),
+          sharesBid: normalized?.sharesBid ?? auditNumber(category.noOfsharesBid, category.noOfSharesBid, category.no_of_shares_bid, item.noOfsharesBid),
+          sourceTimestamp: normalized?.snapshotTimestamp.toISOString() ?? null,
+          categoryFieldsPresent,
+        };
+      }),
+    };
+    return normalizedRows.filter((item): item is NormalizedSubscriptionPayload => item !== null);
   }
 }
