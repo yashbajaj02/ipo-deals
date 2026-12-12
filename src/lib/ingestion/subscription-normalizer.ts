@@ -34,10 +34,10 @@ export function normalizeIpoAlertsSubscription(
   providerId = 'ipo_alerts',
 ): NormalizedSubscriptionPayload | null {
   const subscription = objectValue(item.subscription ?? item.subscriptionData ?? item.subscription_data);
-  const categories = objectValue(subscription.categories ?? subscription.categoryBreakdown ?? subscription.category_breakdown);
-  const qibSubscription = readNumber(categories.qib, categories.QIB, subscription.qib, subscription.qibSubscription, subscription.qib_subscription);
-  const niiSubscription = readNumber(categories.nii, categories.NII, subscription.nii, subscription.niiSubscription, subscription.nii_subscription);
-  const retailSubscription = readNumber(categories.retail, categories.Retail, subscription.retail, subscription.retailSubscription, subscription.retail_subscription);
+  const categories = objectValue(subscription.categories ?? subscription.categoryBreakdown ?? subscription.category_breakdown ?? item.categories);
+  const qibSubscription = readNumber(categories.qib, categories.QIB, subscription.qib, subscription.qibSubscription, subscription.qib_subscription, item.qib, item.qibSubscription, item.qib_subscription);
+  const niiSubscription = readNumber(categories.nii, categories.NII, subscription.nii, subscription.niiSubscription, subscription.nii_subscription, item.nii, item.niiSubscription, item.nii_subscription);
+  const retailSubscription = readNumber(categories.retail, categories.Retail, subscription.retail, subscription.retailSubscription, subscription.retail_subscription, item.retail, item.retailSubscription, item.retail_subscription);
   const sharesOffered = readNumber(
     subscription.noOfSharesOffered,
     subscription.no_of_shares_offered,
@@ -54,9 +54,6 @@ export function normalizeIpoAlertsSubscription(
     item.noOfsharesBid,
     item.noOfSharesBid,
   );
-  const categoryTotal = qibSubscription != null && niiSubscription != null && retailSubscription != null
-    ? qibSubscription + niiSubscription + retailSubscription
-    : undefined;
   const totalSubscription = readNumber(
     subscription.timesSubscribed,
     subscription.times_subscribed,
@@ -64,11 +61,13 @@ export function normalizeIpoAlertsSubscription(
     subscription.overall,
     subscription.totalSubscription,
     subscription.total_subscription,
+    subscription.overallSubscription,
+    subscription.overall_subscription,
     item.timesSubscribed,
     item.times_subscribed,
   ) ?? (sharesBid != null && sharesOffered != null && sharesOffered > 0
     ? sharesBid / sharesOffered
-    : categoryTotal);
+    : undefined);
 
   const companyName = String(item.name || item.company || item.company_name || item.display_name || '').trim();
   const companySlug = toSlug(item);

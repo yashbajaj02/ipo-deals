@@ -22,7 +22,7 @@ test('IPO Alerts documented overall subscription fields normalize for Neon', () 
   assert.equal(result?.symbol, 'EXAMPLE');
 });
 
-test('IPO Alerts subscription derives total only from real shares or complete category values', () => {
+test('IPO Alerts subscription derives total only from real shares or an explicit overall value', () => {
   const fromShares = normalizeIpoAlertsSubscription({
     slug: 'shares-ipo',
     subscription: { noOfSharesOffered: 100, noOfsharesBid: 250 },
@@ -33,7 +33,18 @@ test('IPO Alerts subscription derives total only from real shares or complete ca
     slug: 'categories-ipo',
     subscription: { categories: { qib: 1.2, nii: 0.8, retail: 3.1 } },
   });
-  assert.equal(fromCategories?.totalSubscription, 5.1);
+  assert.equal(fromCategories, null);
+});
+
+test('IPO Alerts maps category aliases without inventing a total', () => {
+  const result = normalizeIpoAlertsSubscription({
+    slug: 'category-aliases',
+    subscription: { overall_subscription: '1.02x', qib_subscription: '0.50x', nii_subscription: '1.20x', retail_subscription: '0.80x' },
+  });
+  assert.equal(result?.totalSubscription, 1.02);
+  assert.equal(result?.qibSubscription, 0.5);
+  assert.equal(result?.niiSubscription, 1.2);
+  assert.equal(result?.retailSubscription, 0.8);
 });
 
 test('IPO Alerts missing bid data stays unavailable instead of inventing a zero', () => {

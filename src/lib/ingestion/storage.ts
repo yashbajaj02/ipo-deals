@@ -14,7 +14,7 @@ import {
   ingestionLogs,
   ipoStagingRecords,
 } from '@/db/schema';
-import { eq, and, or, sql } from 'drizzle-orm';
+import { eq, and, or, sql, desc } from 'drizzle-orm';
 import {
   NormalizedIpoPayload,
   NormalizedGmpPayload,
@@ -570,7 +570,8 @@ export async function saveIngestionDataToNeon(
       const validation = validateGmpPayload(gmp);
       if (!validation.isValid || !validation.data) continue;
       const [latest] = await db.select().from(ipoGmpHistory)
-        .where(eq(ipoGmpHistory.ipoId, target.id)).limit(1);
+        .where(and(eq(ipoGmpHistory.ipoId, target.id), eq(ipoGmpHistory.snapshotDateIst, asOfDate)))
+        .orderBy(desc(ipoGmpHistory.sourceTimestamp)).limit(1);
       const sourceTime = validation.data.sourceTimestamp.getTime();
       if (latest?.sourceTimestamp && sourceTime < latest.sourceTimestamp.getTime()) continue;
       if (latest?.sourceTimestamp && sourceTime === latest.sourceTimestamp.getTime() &&
@@ -578,7 +579,7 @@ export async function saveIngestionDataToNeon(
 
       const merged = mergeGmpSnapshot(latest, validation.data);
       await db.insert(ipoGmpHistory).values({
-        ipoId: target.id, dataSourceId,
+        ipoId: target.id, snapshotDateIst: asOfDate, dataSourceId,
         gmpAmount: merged.gmpAmount,
         gmpPercentage: merged.gmpPercentage,
         estimatedListingPrice: merged.estimatedListingPrice,
@@ -586,7 +587,7 @@ export async function saveIngestionDataToNeon(
         fetchedTimestamp: fetchedAt,
         verificationStatus: 'PROVISIONAL',
       }).onConflictDoUpdate({
-        target: ipoGmpHistory.ipoId,
+        target: [ipoGmpHistory.ipoId, ipoGmpHistory.snapshotDateIst],
         set: {
           dataSourceId,
           gmpAmount: merged.gmpAmount,

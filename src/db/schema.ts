@@ -222,6 +222,7 @@ export const ipoGmpHistory = pgTable(
     ipoId: uuid('ipo_id')
       .notNull()
       .references(() => ipos.id, { onDelete: 'cascade' }),
+    snapshotDateIst: date('snapshot_date_ist').notNull(),
     dataSourceId: uuid('data_source_id').references(() => dataSources.id),
     gmpAmount: numeric('gmp_amount', { precision: 10, scale: 2 }).notNull(),
     gmpPercentage: numeric('gmp_percentage', { precision: 6, scale: 2 }).notNull(),
@@ -241,7 +242,7 @@ export const ipoGmpHistory = pgTable(
     ),
   },
   (table) => [
-    uniqueIndex('uq_ipo_gmp_history_ipo_id').on(table.ipoId),
+    uniqueIndex('uq_ipo_gmp_history_ipo_date').on(table.ipoId, table.snapshotDateIst),
   ]
 );
 

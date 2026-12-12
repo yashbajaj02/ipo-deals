@@ -71,6 +71,13 @@
       "when": 1796891661000,
       "tag": "0009_pipeline_latest_only",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797072000000,
+      "tag": "0010_daily_ist_gmp_snapshots",
+      "breakpoints": true
     }
   ]
 }

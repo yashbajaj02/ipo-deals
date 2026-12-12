@@ -93,7 +93,7 @@ export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps
     if (ipo.priceBandMax) return `₹${ipo.priceBandMax}`;
     if (ipo.priceBandMin) return `₹${ipo.priceBandMin}`;
     if (ipo.issuePrice) return `₹${ipo.issuePrice}`;
-    return ipo.feedStage === 'UPCOMING' ? 'Currently not available' : '—';
+    return ipo.feedStage === 'UPCOMING' ? 'Not available' : '—';
   };
 
   // Current unofficial rumor quote
@@ -137,7 +137,7 @@ export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps
     if (ipo.lotSize && ipo.lotSize > 0) {
       return `${ipo.lotSize} Shares`;
     }
-    return ipo.feedStage === 'UPCOMING' ? 'Currently not available' : '—';
+    return ipo.feedStage === 'UPCOMING' ? 'Not available' : '—';
   };
 
   // Listed rows may lack a separately persisted final issue price when the
