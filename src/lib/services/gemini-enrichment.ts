@@ -10,7 +10,7 @@ import { usageTracker } from '@/lib/ingestion/usage-tracker';
 // are mapped to the retired groq/compound model for this account.
 const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const GROQ_MODEL = 'openai/gpt-oss-20b';
-export const RESEARCH_PIPELINE_VERSION = 'g35fl-lite>oss20b-browser>tavily-v8';
+export const RESEARCH_PIPELINE_VERSION = 'g35fl-lite>oss20b-browser>tavily-v9';
 let groqKeyCooldownUntil = 0;
 
 function nextIstanbulQuotaReset(): Date {
@@ -165,6 +165,11 @@ function readGroqSearchSources(message: Record<string, unknown>): ResearchSource
   for (const tool of tools) {
     visitSearchResults(tool);
   }
+  // Groq's documented final browser-search output is exposed in
+  // message.content. The server may omit executed_tools from this response,
+  // so retain exact HTTPS links that the model returns after its required
+  // browser_search call instead of dropping an otherwise grounded answer.
+  if (typeof message.content === 'string') addUrlsFromText(message.content);
   return readModelSources(sources);
 }
 
