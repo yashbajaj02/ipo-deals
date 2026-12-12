@@ -9,7 +9,7 @@ import { usageTracker } from '@/lib/ingestion/usage-tracker';
 // Groq's live catalog has no Compound model; GPT-OSS 20B supports browser_search.
 const GEMINI_MODEL = 'gemini-2.5-flash';
 const GROQ_MODEL = 'openai/gpt-oss-20b';
-export const RESEARCH_PIPELINE_VERSION = 'g25flash>oss20b-browser>tavily-v11';
+export const RESEARCH_PIPELINE_VERSION = 'g25flash>oss20b-browser>tavily-v12';
 let groqKeyCooldownUntil = 0;
 
 function nextIstanbulQuotaReset(): Date {
@@ -523,9 +523,19 @@ export async function generateGeminiAbout(
         issue: Object.fromEntries(Object.entries(previousResearch.issue).filter(([, field]) => !field.approximate)),
       };
     }
+    const requiredOfferFields = ['faceValue', 'freshIssue', 'offerForSale', 'listingExchange', 'registrar'] as const;
+    const missingOfferFields = requiredOfferFields.some((field) =>
+      !knownFields.includes(field) && !previousResearch.issue?.[field],
+    );
+    const strengthsCached = Array.isArray(existing?.strengths) && existing.strengths.length > 0;
+    const risksCached = Array.isArray(existing?.risks) && existing.risks.length > 0;
+    const completeResearch = Boolean(
+      previousResearch.text && previousResearch.sources?.length && strengthsCached && risksCached &&
+      !missingOfferFields && existing?.officialWebsite,
+    );
     const sameResearchInput = existing?.aiSourceHash === sourceHash && existing?.aiModelVersion === RESEARCH_PIPELINE_VERSION;
-    if (!options?.forceRefresh && sameResearchInput && previousResearch.text && previousResearch.sources?.length) {
-      return { aiDescription: previousResearch.text, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: existing?.aiGeneratedAt || now, status: 'CACHED' };
+    if (!options?.forceRefresh && sameResearchInput && completeResearch) {
+      return { aiDescription: previousResearch.text!, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: existing?.aiGeneratedAt || now, status: 'CACHED' };
     }
     if (!options?.forceRefresh && sameResearchInput && existing?.aiGeneratedAt && getISTDay(existing.aiGeneratedAt) === getISTDay(now)) {
       return { aiDescription: null, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: existing.aiGeneratedAt, status: 'FALLBACK_INSUFFICIENT', error: 'Research was already attempted for this IPO today; it will retry on the next daily run.' };
@@ -690,7 +700,14 @@ CRITICAL GROUNDING RULES:
   const missing = issueResearchFields.filter((field) => !mergedIssue[field] && !knownFields.includes(field));
   const missingText = !geminiText && !previousResearch.text;
   let groqResult: Awaited<ReturnType<typeof requestGroqFallback>> = null;
-  if ((missingText || missing.length > 0) && process.env.GROQ_API_KEY && !groqResult) {
+  const missingResearch = [
+    ...(missingText ? ['text'] : []),
+    ...missing,
+    ...(!hasStrengths && geminiStrengths.length === 0 ? ['strengths'] : []),
+    ...(!hasRisks && geminiRisks.length === 0 ? ['risks'] : []),
+    ...(!ctx.officialWebsite && !geminiOfficialDomain ? ['official_domain'] : []),
+  ];
+  if (missingResearch.length > 0 && process.env.GROQ_API_KEY && !groqResult) {
     const knownContext = [
       ctx.companyName ? `Company name: ${ctx.companyName}` : '',
       ctx.category ? `IPO board category (not a business sector): ${ctx.category}` : '',
@@ -708,7 +725,7 @@ CRITICAL GROUNDING RULES:
       'Missing field: source-verified company overview',
     ].filter(Boolean);
     const fallbackContext = knownContext.join('\n');
-    groqResult = await requestGroqFallback(missingText ? ['text', ...missing] : missing, fallbackContext);
+    groqResult = await requestGroqFallback(missingResearch, fallbackContext);
   }
   const groqText = groqResult?.sources.length && validateGeminiOutput(groqResult.text || '', contextDetails, true) ? groqResult.text!.trim() : '';
   const tavilyResult = !geminiText && !groqText && !previousResearch.text && process.env.TAVILY_API_KEY
