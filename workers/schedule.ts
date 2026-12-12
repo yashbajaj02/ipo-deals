@@ -57,18 +57,17 @@ export function determineScheduledMode(event: ScheduledEvent): ScheduledEvaluati
       ? 'lifecycle'
       : 'noop';
   } else if (cron === '0,5,30 4,6,8,10,12 * * 1-5' || cron === '0,5,30,45 4,6,8,10,12 * * 1-5') {
-    // CMP uses the 15:35 IST slot (10:05 UTC); the old 15:30 slot is retired.
-    // Minute 5 at the other hours is an intentional no-op. Subscription at
-    // The 09:30 IST listing job also runs the first CMP refresh.
+    // 09:30, 11:30, and 13:30 IST are CMP refreshes; 15:35 IST is the final
+    // refresh. The separate 10:15 IST slot captures listing-day opening prices.
     if (utcMinutes === 30) mode = 'subscription';
-    else if (utcMinutes === 0 && utcHours === 4) mode = 'listing';
+    else if (utcMinutes === 45 && utcHours === 4) mode = 'listing';
     else if ((utcMinutes === 0 && [4, 6, 8].includes(utcHours)) || (utcMinutes === 5 && utcHours === 10)) mode = 'cmp';
     else mode = 'noop';
   } else if (cron === '0,30,45 4,6,8,10,12 * * 1-5') {
     // Combine subscription, CMP and listing work in one Worker cron expression.
     // Unused minute/hour combinations are explicit no-ops and make no API calls.
     if (utcMinutes === 30) mode = 'subscription';
-    else if (utcMinutes === 0 && utcHours === 4) mode = 'listing';
+    else if (utcMinutes === 45 && utcHours === 4) mode = 'listing';
     else if (utcMinutes === 0 && [4, 6, 8, 10].includes(utcHours)) mode = 'cmp';
     else mode = 'noop';
   } else if (cron === '0 4,6,8,10 * * 1-5') {

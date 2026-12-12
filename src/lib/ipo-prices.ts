@@ -35,10 +35,10 @@ export function isBeforeListing(timestamp: Date, listingDate?: string): boolean 
   return !listingDate || timestamp.getTime() < new Date(`${listingDate}T09:00:00+05:30`).getTime();
 }
 
-/** Listing quote dispatch is allowed through the 09:35 IST minute. */
+/** Listing quote dispatch is allowed from 10:05 through the 10:15 IST minute. */
 export function isListingCaptureWindow(timestamp: Date): boolean {
   const ist = new Date(timestamp.getTime() + 330 * 60_000);
   const day = ist.getUTCDay();
   const minute = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  return day >= 1 && day <= 5 && minute >= 570 && minute <= 575;
+  return day >= 1 && day <= 5 && minute >= 605 && minute <= 615;
 }

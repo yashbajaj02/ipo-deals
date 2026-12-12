@@ -449,10 +449,10 @@ export class FallbackProviderService {
         lte(ipoDates.listingDate, today),
       )).orderBy(ipos.id);
 
-    // The 09:30 job captures opening prices and runs the first CMP refresh.
-    // A listing request also supplies CMP, so don't request that issuer twice.
+    // Listing capture runs separately at 10:15 IST. Keep it to IPOs listing
+    // today; CMP refreshes run only at their four configured market slots.
+    const cmpTargets = mode === 'cmp' ? listed : [];
     const listingIds = new Set(listingTargets.map((ipo) => ipo.id));
-    const cmpTargets = listed.filter((ipo) => !listingIds.has(ipo.id));
     const slot = Math.floor(fetchedAt.getTime() / (2 * 60 * 60 * 1000));
     const cmpBatch = Array.from({ length: Math.min(2, cmpTargets.length) }, (_, i) =>
       cmpTargets[(slot * 2 + i) % cmpTargets.length]);
