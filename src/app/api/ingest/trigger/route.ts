@@ -164,7 +164,7 @@ export async function POST(req: NextRequest) {
     await usageTracker.syncWithDatabase();
     try {
       const result = await refreshCompanyResearch({ slug: bodyOptions.slug });
-      const logo = await refreshNextIpoLogo().catch((error) => ({
+      const logo = await refreshNextIpoLogo({ slug: bodyOptions.slug }).catch((error) => ({
         status: 'error',
         reason: error instanceof Error ? error.message : 'logo_worker_failed',
       }));

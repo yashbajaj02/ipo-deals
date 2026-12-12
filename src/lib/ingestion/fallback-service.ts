@@ -165,8 +165,6 @@ export class FallbackProviderService {
           detailsMap[provider.providerId] = { status: 'success', gmpCount: saved.gmpProcessed };
           break;
         } catch (error) {
-          const limited = error instanceof ProviderQuotaExceededError;
-          if (limited) await this.lockProvider(provider.providerId, error.resetAt, error.message);
           failedProviders.push(provider.providerId);
           detailsMap[provider.providerId] = { status: 'error', error: error instanceof Error ? error.message : String(error) };
         }
@@ -357,18 +355,6 @@ export class FallbackProviderService {
             ? 429
             : 500;
 
-        if (isRateLimit) {
-          const resetAt =
-            err instanceof ProviderQuotaExceededError
-              ? err.resetAt
-              : new Date(Date.now() + 60 * 60 * 1000);
-          await this.lockProvider(
-            this.ipoAlerts.providerId,
-            resetAt,
-            err instanceof Error ? err.message : 'Quota exceeded'
-          );
-        }
-
         await recordIngestionFailureLog({
           providerId: this.ipoAlerts.providerId,
           providerName: this.ipoAlerts.providerName,
@@ -470,7 +456,8 @@ export class FallbackProviderService {
         break;
       }
     }
-    if (quotes.size) await saveMarketQuoteSnapshot(quotes, { captureListingPrice: mode === 'listing' });
+    // The snapshot writer only captures an opening price on the listing day.
+    if (quotes.size) await saveMarketQuoteSnapshot(quotes, { captureListingPrice: true });
     details.savedQuotes = quotes.size;
     if (errors.length) details.errors = errors;
     return { success: quotes.size > 0 || errors.length === 0, providerUsed: quotes.size ? 'indian_api' : 'none', fallbackOccurred: false, recordsProcessed: quotes.size, timestamp: fetchedAt, details };

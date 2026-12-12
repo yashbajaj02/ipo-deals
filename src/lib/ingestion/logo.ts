@@ -82,8 +82,7 @@ async function lookupOfficialBrandLogo(domain: string): Promise<string | null> {
     signal: AbortSignal.timeout(15_000),
   });
   if (response.status === 429 || response.status >= 500) {
-    const [year, month, day] = usageTracker.getTodayDateStr().split('-').map(Number);
-    await usageTracker.lockProvider('brandfetch', new Date(Date.UTC(year, month - 1, day + 1, -5, -30)), `Brandfetch HTTP ${response.status}; retry deferred until next IST day.`);
+    await usageTracker.lockProvider('brandfetch', usageTracker.getProviderRetryAt(response), `Brandfetch HTTP ${response.status}.`);
     throw new Error(`Brandfetch returned HTTP ${response.status}`);
   }
   if (response.status === 404) return null;
@@ -117,8 +116,7 @@ async function uploadLogoToCloudinary(sourceUrl: string, slug: string): Promise<
     signal: AbortSignal.timeout(30_000),
   });
   if (response.status === 429 || response.status >= 500) {
-    const [year, month, day] = usageTracker.getTodayDateStr().split('-').map(Number);
-    await usageTracker.lockProvider('cloudinary', new Date(Date.UTC(year, month - 1, day + 1, -5, -30)), `Cloudinary HTTP ${response.status}; retry deferred until next IST day.`);
+    await usageTracker.lockProvider('cloudinary', usageTracker.getProviderRetryAt(response), `Cloudinary HTTP ${response.status}.`);
     throw new Error(`Cloudinary returned HTTP ${response.status}`);
   }
   if (!response.ok) return null;
@@ -150,7 +148,7 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
   }
 
   const now = new Date();
-  const retryBefore = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const retryBefore = new Date(now.getTime() - 10 * 60 * 1000);
   const abandonedBefore = new Date(now.getTime() - 20 * 60 * 1000);
   const today = usageTracker.getTodayDateStr();
   const listedLogoCutoff = new Date(`${today}T00:00:00.000Z`);
@@ -175,7 +173,7 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
   );
   const activeNonListedLogoWindow = and(
     inArray(ipos.status, ['UPCOMING', 'OPEN', 'CLOSED']),
-    activeOffering,
+    or(activeOffering, eq(ipos.status, 'UPCOMING')),
     or(isNull(ipoDates.listingDate), gt(ipoDates.listingDate, today)),
   );
   const eligibleLogoWindow = or(activeNonListedLogoWindow, recentListedLogoWindow);
@@ -197,7 +195,7 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
         AND (
           (i.status IN ('UPCOMING', 'OPEN', 'CLOSED')
             AND (d.listing_date IS NULL OR d.listing_date > t.day)
-            AND (
+            AND (i.status = 'UPCOMING' OR
               (d.offer_start_date IS NOT NULL AND d.offer_start_date <= t.day
                 AND (d.offer_end_date IS NULL OR d.offer_end_date >= t.day))
               OR
@@ -278,6 +276,7 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
       eq(ipos.isArchived, false),
       eq(ipos.officialWebsite, target.officialWebsite),
       isNotNull(ipos.logoUrl),
+      eq(ipos.logoSource, 'brandfetch-cloudinary'),
     ))
     .orderBy(desc(ipos.logoFetchedAt))
     .limit(1);
@@ -290,6 +289,10 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
       logoStatus: 'verified',
     }).where(and(inArray(ipos.id, siblingIds), isNull(ipos.logoUrl)));
     return { status: 'reused', slug: target.slug, domain } as const;
+  }
+
+  if (!usageTracker.hasQuota('brandfetch') || !usageTracker.hasQuota('cloudinary')) {
+    return { status: 'skipped', reason: 'logo_provider_cooldown' } as const;
   }
 
   // Claim every active duplicate row sharing this exact, pre-verified website

@@ -10,7 +10,7 @@ const MAX_RESEARCH_IPOS_PER_RUN = 3;
 const IPO_RESEARCH_PAUSE_MS = 3_000;
 
 function hasValue(value: unknown): boolean {
-  return value != null && String(value).trim() !== '';
+  return value != null && !/^(?:|[-—]|unavailable|not available|unknown|n\/a|tba)$/i.test(String(value).trim());
 }
 
 function isStaticResearchComplete(row: {
@@ -35,7 +35,7 @@ function isStaticResearchComplete(row: {
     fieldCached(row.ofsCrores, summary.issue?.offerForSale) &&
     fieldCached(row.listingExchange, summary.issue?.listingExchange) &&
     fieldCached(row.registrar, summary.issue?.registrar) &&
-    hasValue(row.officialWebsite) && hasValue(row.logoUrl);
+    (hasValue(row.officialWebsite) || hasValue(row.logoUrl));
 }
 
 function sleep(ms: number): Promise<void> {
@@ -154,12 +154,12 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
       listingExchange: company.listingExchange,
       registrar: company.registrar,
     });
-    const logoResult = await refreshNextIpoLogo({ slug: company.slug }).catch((error) => ({
+    const logoResult = company.logoUrl ? { status: 'cached' as const } : await refreshNextIpoLogo({ slug: company.slug }).catch((error) => ({
       status: 'error' as const,
       reason: error instanceof Error ? error.message : 'logo_backfill_failed',
     }));
 
-    const researchSaved = summary.status === 'GENERATED' && Boolean(summary.aiDescription);
+    const researchSaved = summary.status === 'GENERATED';
     const httpStatus = summary.error?.match(/HTTP\s+(\d{3})/i)?.[1];
     await db.insert(ingestionLogs).values({
       status: researchSaved ? 'RESEARCH_SAVED' : 'RESEARCH_FAILED',

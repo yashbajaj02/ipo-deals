@@ -80,13 +80,13 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
       });
 
       if (res.status === 429 || res.status === 402) {
-        const resetAt = this.nextQuotaDay();
-        await usageTracker.lockProvider(this.providerId, resetAt, `IPO Alerts rate limit/quota reached (HTTP ${res.status}); no same-day retry.`);
+        const resetAt = usageTracker.getProviderRetryAt(res);
+        await usageTracker.lockProvider(this.providerId, resetAt, `IPO Alerts rate limit/quota reached (HTTP ${res.status}).`);
         throw new ProviderQuotaExceededError(this.providerId, resetAt, `IPO Alerts rate limit reached (HTTP ${res.status})`, res.status);
       }
 
       if (!res.ok) {
-        await usageTracker.lockProvider(this.providerId, this.nextQuotaDay(), `IPO Alerts HTTP ${res.status}; no same-day retry.`);
+        await usageTracker.lockProvider(this.providerId, usageTracker.getProviderRetryAt(res), `IPO Alerts HTTP ${res.status}.`);
         throw new Error(`IPO Alerts API returned HTTP ${res.status}`);
       }
 
@@ -94,7 +94,6 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
       try {
         json = await res.json() as Record<string, unknown>;
       } catch (error) {
-        await usageTracker.lockProvider(this.providerId, this.nextQuotaDay(), 'IPO Alerts invalid JSON; no same-day retry.');
         throw error;
       }
       const list = Array.isArray(json.ipos)
@@ -116,7 +115,7 @@ export class IpoAlertsProviderAdapter extends BaseIpoProviderAdapter {
       return { items: list as Record<string, unknown>[], totalPages };
     } catch (err) {
       if (err instanceof ProviderQuotaExceededError) throw err;
-      await usageTracker.lockProvider(this.providerId, this.nextQuotaDay(), 'IPO Alerts network failure; request deferred until the next IST quota day.');
+      await usageTracker.lockProvider(this.providerId, usageTracker.getProviderRetryAt(), 'IPO Alerts request failed.');
       console.warn(`[ipo_alerts] Fetch error for page ${page}:`, err instanceof Error ? err.message : err);
       throw err;
     }

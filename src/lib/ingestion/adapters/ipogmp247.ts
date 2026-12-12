@@ -24,19 +24,16 @@ export class IpoGmp247ProviderAdapter extends BaseIpoProviderAdapter {
         headers: { 'x-api-key': apiKey, Accept: 'application/json' }, signal: AbortSignal.timeout(15000),
       });
     } catch (error) {
-      const [year, month, day] = usageTracker.getTodayDateStr().split('-').map(Number);
-      await usageTracker.lockProvider(this.providerId, new Date(Date.UTC(year, month - 1, day + 1, -5, -30)), 'IPOGMP247 request failed; no same-day retry.');
+      await usageTracker.lockProvider(this.providerId, usageTracker.getProviderRetryAt(), 'IPOGMP247 request failed.');
       throw error;
     }
     if (response.status === 429 || response.status === 402) {
-      const [year, month, day] = usageTracker.getTodayDateStr().split('-').map(Number);
-      const resetAt = new Date(Date.UTC(year, month - 1, day + 1, -5, -30));
+      const resetAt = usageTracker.getProviderRetryAt(response);
       await usageTracker.lockProvider(this.providerId, resetAt, `IPOGMP247 rate limit (HTTP ${response.status})`);
       throw new ProviderQuotaExceededError(this.providerId, resetAt, 'IPOGMP247 rate limit reached', response.status);
     }
     if (!response.ok) {
-      const [year, month, day] = usageTracker.getTodayDateStr().split('-').map(Number);
-      await usageTracker.lockProvider(this.providerId, new Date(Date.UTC(year, month - 1, day + 1, -5, -30)), `IPOGMP247 HTTP ${response.status}; no same-day retry.`);
+      await usageTracker.lockProvider(this.providerId, usageTracker.getProviderRetryAt(response), `IPOGMP247 HTTP ${response.status}.`);
       throw new Error(`IPOGMP247 API returned HTTP ${response.status}`);
     }
     const body = await response.json() as { data?: Record<string, unknown>[]; ipos?: Record<string, unknown>[] };

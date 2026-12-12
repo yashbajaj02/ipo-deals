@@ -123,9 +123,9 @@ export function mergeIpoRecord(
     priceBandMax: incoming.priceBandMax != null && !isNaN(Number(incoming.priceBandMax))
       ? String(incoming.priceBandMax)
       : (existing?.priceBandMax ?? null),
-    lotSize: incoming.lotSize != null && Number(incoming.lotSize) > 0
-      ? Number(incoming.lotSize)
-      : (existing?.lotSize ?? null),
+    lotSize: existing?.status === 'LISTED' && Number(existing.lotSize) > 0
+      ? existing.lotSize!
+      : (incoming.lotSize && incoming.lotSize > 0 ? incoming.lotSize : existing?.lotSize ?? null),
     issueSizeCrores: incoming.issueSizeCrores != null && !isNaN(Number(incoming.issueSizeCrores))
       ? String(incoming.issueSizeCrores)
       : (existing?.issueSizeCrores ?? null),
@@ -285,9 +285,9 @@ export function mergeListingResults(
     issuePrice: incoming.issuePrice != null && !isNaN(Number(incoming.issuePrice))
       ? String(incoming.issuePrice)
       : (existing?.issuePrice || '0'),
-    listingPrice: incoming.listingPrice != null && !isNaN(Number(incoming.listingPrice))
-      ? String(incoming.listingPrice)
-      : (existing?.listingPrice || '0'),
+    listingPrice: existing?.listingPrice && Number(existing.listingPrice) > 0
+      ? existing.listingPrice
+      : String(incoming.listingPrice != null && incoming.listingPrice > 0 ? incoming.listingPrice : 0),
     listedDate: incoming.listedDate || existing?.listedDate || new Date().toISOString().split('T')[0],
   };
 }

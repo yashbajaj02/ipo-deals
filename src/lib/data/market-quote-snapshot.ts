@@ -33,7 +33,6 @@ export async function saveMarketQuoteSnapshot(quotes: Map<string, IpoMarketQuote
     if (!Number.isFinite(lastUpdated.getTime())) continue;
     const [existing] = await db.select().from(ipoMarketQuotes).where(eq(ipoMarketQuotes.ipoId, ipoId)).limit(1);
     if (existing && lastUpdated.getTime() < existing.lastUpdated.getTime()) continue;
-    if (existing && lastUpdated.getTime() === existing.lastUpdated.getTime() && Number(existing.ltp) === quote.ltp) continue;
 
     await db.insert(ipoMarketQuotes).values({
       ipoId,
@@ -81,7 +80,11 @@ export async function saveMarketQuoteSnapshot(quotes: Map<string, IpoMarketQuote
     if (options.captureListingPrice && quote.listingPrice && quote.listingPrice > 0 && row?.listingDate && String(row.listingDate) === today && base && base > 0) {
       await db.insert(ipoListingResults).values({
         ipoId, issuePrice: String(base), listingPrice: String(quote.listingPrice), listedDate: today,
-      }).onConflictDoNothing({ target: ipoListingResults.ipoId });
+      }).onConflictDoUpdate({
+        target: ipoListingResults.ipoId,
+        set: { listingPrice: String(quote.listingPrice) },
+        setWhere: sql`${ipoListingResults.listingPrice} <= 0`,
+      });
     }
   }
 }

@@ -9,26 +9,8 @@ import { usageTracker } from '@/lib/ingestion/usage-tracker';
 // Groq's live catalog has no Compound model; GPT-OSS 20B supports browser_search.
 const GEMINI_MODEL = 'gemini-2.5-flash';
 const GROQ_MODEL = 'openai/gpt-oss-20b';
-export const RESEARCH_PIPELINE_VERSION = 'g25flash>oss20b-browser>tavily-v12';
+export const RESEARCH_PIPELINE_VERSION = 'g25flash>oss20b-browser>tavily-v13';
 let groqKeyCooldownUntil = 0;
-
-function nextIstanbulQuotaReset(): Date {
-  const [year, month, day] = usageTracker.getTodayDateStr().split('-').map(Number);
-  return new Date(Date.UTC(year, month - 1, day + 1, -5, -30));
-}
-
-function researchRetryAt(status: number, message: string): Date {
-  if (status === 429 || status === 402 || (status === 403 && /quota|resource[_ ]exhausted|rate.?limit/i.test(message))) {
-    return nextIstanbulQuotaReset();
-  }
-  if (status === 404 && /model|not found|no longer available|does not exist/i.test(message)) {
-    // A bad model ID is a configuration failure, not a transient outage.
-    // Stop burning one request on every 10-minute IPO slot until quota reset.
-    return nextIstanbulQuotaReset();
-  }
-  if (status >= 500) return new Date(Date.now() + 9 * 60 * 1000);
-  return new Date(Date.now() + 30 * 60 * 1000);
-}
 
 export interface EnrichmentContext {
   companyName: string;
@@ -362,7 +344,7 @@ async function requestGroqFallback(
           tool_choice: 'required',
           tools: [{ type: 'browser_search' }],
           messages: [
-            { role: 'user', content: `Search for ${companyName}; confirm the exact issuer from official sources. Return one JSON object: {"text":"3–4 sentence factual company profile","strengths":["verified fact"],"risks":["verified fact"],"official_domain":"verified issuer domain or null","issue":{"field":{"value":"...","approximate":true}},"sources":[{"title":"...","url":"https://..."}],"rhpUrl":"...","drhpUrl":"..."}. Fill only facts supported by retrieved sources. Missing issue fields: ${missing.filter((field) => field !== 'text').join(', ')}. Use only exact source URLs returned by browser search; omit unknowns and recommendations.` },
+            { role: 'user', content: `Search for ${companyName}; confirm the exact issuer from official sources. Return one JSON object: {"text":"3–4 sentence factual company profile","strengths":["verified fact"],"risks":["verified fact"],"official_domain":"verified issuer domain or null","issue":{"field":{"value":"...","approximate":true}},"sources":[{"title":"...","url":"https://..."}],"rhpUrl":"...","drhpUrl":"..."}. Fill only facts supported by retrieved sources. Fill only these missing fields: ${missing.join(', ')}. Use only exact source URLs returned by browser search; omit unknowns and recommendations.` },
           ],
         }),
       });
@@ -370,7 +352,7 @@ async function requestGroqFallback(
         const detail = await getSafeProviderError(response);
         lastError = `Groq HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
         console.warn(`[Groq Enrichment] Key ${index + 1} returned ${lastError}`);
-        const resetAt = researchRetryAt(response.status, lastError);
+        const resetAt = usageTracker.getProviderRetryAt(response, lastError);
         groqKeyCooldownUntil = resetAt.getTime();
         await usageTracker.lockProvider('groq', resetAt, `${lastError}; retry deferred until ${resetAt.toISOString()}.`);
         break;
@@ -430,15 +412,11 @@ async function requestGroqFallback(
     } catch (error) {
       lastError = `Groq key ${index + 1} request failed: ${error instanceof Error ? error.message : 'network or response error'}`;
       console.warn(`[Groq Enrichment] Key ${index + 1} request failed safely:`, lastError);
-      const resetAt = new Date(Date.now() + 9 * 60 * 1000);
+      const resetAt = usageTracker.getProviderRetryAt();
       groqKeyCooldownUntil = resetAt.getTime();
       await usageTracker.lockProvider('groq', resetAt, `Groq request failed; retry deferred until ${resetAt.toISOString()}.`);
       break;
     }
-  }
-  const activeKeys = keys.length && groqKeyCooldownUntil > Date.now() ? [0] : [];
-  if (!collected.text && !Object.keys(collected.issue).length && !collected.sources.length && activeKeys.length === keys.length && keys.length) {
-    await usageTracker.lockProvider('groq', new Date(groqKeyCooldownUntil), 'Groq single key is rate limited');
   }
   const hasCollectedData = Boolean(collected.text || Object.keys(collected.issue).length || collected.sources.length);
   return hasCollectedData
@@ -468,7 +446,7 @@ async function requestTavilySearch(companyName: string): Promise<{ text?: string
       const detail = await getSafeProviderError(response);
       const error = `Tavily HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
       if (response.status === 429 || response.status === 402) {
-        await usageTracker.lockProvider('tavily', nextIstanbulQuotaReset(), error);
+        await usageTracker.lockProvider('tavily', usageTracker.getProviderRetryAt(response, error), error);
       }
       return { sources: [], error };
     }
@@ -533,11 +511,11 @@ export async function generateGeminiAbout(
       previousResearch.text && previousResearch.sources?.length && strengthsCached && risksCached &&
       !missingOfferFields && existing?.officialWebsite,
     );
-    const sameResearchInput = existing?.aiSourceHash === sourceHash && existing?.aiModelVersion === RESEARCH_PIPELINE_VERSION;
-    if (!options?.forceRefresh && sameResearchInput && completeResearch) {
+    const samePipeline = existing?.aiModelVersion === RESEARCH_PIPELINE_VERSION;
+    if (!options?.forceRefresh && completeResearch) {
       return { aiDescription: previousResearch.text!, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: existing?.aiGeneratedAt || now, status: 'CACHED' };
     }
-    if (!options?.forceRefresh && sameResearchInput && existing?.aiGeneratedAt && getISTDay(existing.aiGeneratedAt) === getISTDay(now)) {
+    if (!options?.forceRefresh && samePipeline && existing?.aiGeneratedAt && getISTDay(existing.aiGeneratedAt) === getISTDay(now)) {
       return { aiDescription: null, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: existing.aiGeneratedAt, status: 'FALLBACK_INSUFFICIENT', error: 'Research was already attempted for this IPO today; it will retry on the next daily run.' };
     }
   }
@@ -561,6 +539,8 @@ export async function generateGeminiAbout(
       ctx.listingExchange ? `Listing exchange: ${ctx.listingExchange}` : null,
       ctx.registrar ? `Registrar: ${ctx.registrar}` : null,
     ].filter((value): value is string => Boolean(value)),
+    ctx.officialWebsite ? `Cached issuer website: ${ctx.officialWebsite}` : null,
+    previousResearch.text ? 'About is cached. Leave text empty and focus on other missing fields.' : null,
     filingUrl ? `Known public company filing: ${filingUrl}. Verify it through Google Search before citing it.` : null,
     'Use one targeted Google Search to find the exact issuer and verify its sector and business from an official company website, exchange filing, or prospectus. If identity or business activities cannot be verified, return INSUFFICIENT_CONTEXT.',
     hasStrengths ? `Strengths: ${(ctx.strengths as string[]).join(', ')}` : null,
@@ -613,7 +593,7 @@ CRITICAL GROUNDING RULES:
           tools: [{ googleSearch: {} }],
           generationConfig: {
             temperature: 0.2,
-            maxOutputTokens: 1200,
+            maxOutputTokens: 2400,
             thinkingConfig: { thinkingBudget: 512 },
           },
         }),
@@ -623,7 +603,7 @@ CRITICAL GROUNDING RULES:
     if (!response.ok) {
       const detail = await getSafeProviderError(response);
       geminiError = `Gemini HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
-      const resetAt = researchRetryAt(response.status, geminiError);
+      const resetAt = usageTracker.getProviderRetryAt(response, geminiError);
       await usageTracker.lockProvider('gemini', resetAt, `${geminiError}; retry deferred until ${resetAt.toISOString()}.`);
     }
     else {
@@ -676,7 +656,10 @@ CRITICAL GROUNDING RULES:
           } catch { /* Ignore malformed or unverified domain claims. */ }
         }
       }
-      if (sources.some(isOfficialOfferDocument)) issue = readIssueResearch(structured.issue, false);
+      if (sources.some(isOfficialOfferDocument)) {
+        issue = Object.fromEntries(Object.entries(readIssueResearch(structured.issue))
+          .filter(([field]) => !knownFields.includes(field) && !previousResearch.issue?.[field as typeof issueResearchFields[number]]));
+      }
     } catch {
       researchedText = cleanGenerated;
     }
@@ -691,12 +674,16 @@ CRITICAL GROUNDING RULES:
     const errMsg = err instanceof Error ? err.message : String(err);
     console.warn('[Gemini Enrichment] Request failed safely:', errMsg);
     geminiError = errMsg;
-    const resetAt = new Date(Date.now() + 9 * 60 * 1000);
+    const resetAt = usageTracker.getProviderRetryAt();
     await usageTracker.lockProvider('gemini', resetAt, `Gemini request failed; retry deferred until ${resetAt.toISOString()}.`);
   }
   else if (apiKey) geminiError = 'Gemini Neon quota or pacing gate is active';
 
   const mergedIssue = { ...previousResearch.issue, ...geminiIssue };
+  const geminiFilledGap = Boolean(
+    (!previousResearch.text && geminiText) || (!hasStrengths && geminiStrengths.length) ||
+    (!hasRisks && geminiRisks.length) || (!ctx.officialWebsite && geminiOfficialDomain) || Object.keys(geminiIssue).length,
+  );
   const missing = issueResearchFields.filter((field) => !mergedIssue[field] && !knownFields.includes(field));
   const missingText = !geminiText && !previousResearch.text;
   let groqResult: Awaited<ReturnType<typeof requestGroqFallback>> = null;
@@ -707,7 +694,7 @@ CRITICAL GROUNDING RULES:
     ...(!hasRisks && geminiRisks.length === 0 ? ['risks'] : []),
     ...(!ctx.officialWebsite && !geminiOfficialDomain ? ['official_domain'] : []),
   ];
-  if (missingResearch.length > 0 && process.env.GROQ_API_KEY && !groqResult) {
+  if (!geminiFilledGap && missingResearch.length > 0 && process.env.GROQ_API_KEY) {
     const knownContext = [
       ctx.companyName ? `Company name: ${ctx.companyName}` : '',
       ctx.category ? `IPO board category (not a business sector): ${ctx.category}` : '',
@@ -722,7 +709,7 @@ CRITICAL GROUNDING RULES:
       ctx.registrar ? `Registrar: ${ctx.registrar}` : '',
       ctx.rhpUrl || ctx.drhpUrl ? `Known filing: ${ctx.rhpUrl || ctx.drhpUrl}` : '',
       previousResearch.text ? `Existing company overview: ${previousResearch.text.slice(0, 350)}` : '',
-      'Missing field: source-verified company overview',
+      `Missing research fields: ${missingResearch.join(', ')}`,
     ].filter(Boolean);
     const fallbackContext = knownContext.join('\n');
     groqResult = await requestGroqFallback(missingResearch, fallbackContext);
@@ -732,7 +719,7 @@ CRITICAL GROUNDING RULES:
     ? await requestTavilySearch(ctx.companyName) : null;
   const tavilyText = tavilyResult?.sources.length && validateGeminiOutput(tavilyResult.text || '', contextDetails, true)
     ? tavilyResult.text!.trim() : '';
-  const finalText = geminiText || groqText || tavilyText || previousResearch.text;
+  const finalText = previousResearch.text || geminiText || groqText || tavilyText;
   const acceptedGroqIssue = groqResult?.sources.some(isOfficialOfferDocument)
     ? Object.fromEntries(Object.entries(groqResult.issue ?? {}).filter(([field]) => missing.includes(field as typeof missing[number]))) as typeof mergedIssue
     : {};
@@ -755,7 +742,7 @@ CRITICAL GROUNDING RULES:
       sources: combinedSources,
       issue: finalIssue,
       providers: {
-        about: geminiText ? 'Gemini' : groqText ? `Groq ${groqResult?.keyIndex ?? ''}`.trim() : tavilyText ? 'Tavily' : previousResearch.text ? 'Database' : null,
+        about: previousResearch.text ? previousResearch.providers?.about ?? 'Database' : geminiText ? 'Gemini' : groqText ? `Groq ${groqResult?.keyIndex ?? ''}`.trim() : tavilyText ? 'Tavily' : null,
         issue: Object.fromEntries([
           ...Object.keys(geminiIssue).map((field) => [field, 'Gemini']),
           ...Object.keys(acceptedGroqIssue).map((field) => [field, `Groq ${groqResult?.keyIndex ?? ''}`.trim()]),

@@ -148,9 +148,25 @@ class ApiUsageTracker {
     return new Date(`${this.getTodayDateStr()}T00:00:00+05:30`);
   }
 
-  private getNextISTMidnight(): Date {
+  public getNextISTMidnight(): Date {
     const [year, month, day] = this.getTodayDateStr().split('-').map(Number);
     return new Date(Date.UTC(year, month - 1, day + 1, -5, -30));
+  }
+
+  public getProviderRetryAt(response?: Response, detail = ''): Date {
+    const now = Date.now();
+    const midnight = this.getNextISTMidnight().getTime();
+    if (response?.status === 402 ||
+        ((response?.status === 429 || response?.status === 403) &&
+          /per[ _-]?day|daily|requests?[ _-]?\/\s*day/i.test(detail))) {
+      return new Date(midnight);
+    }
+    const retryAfter = response?.headers.get('Retry-After');
+    const retryAt = retryAfter && /^\d+(?:\.\d+)?$/.test(retryAfter)
+      ? now + Number(retryAfter) * 1_000
+      : retryAfter ? Date.parse(retryAfter) : NaN;
+    const fallback = response?.status === 429 ? 65_000 : 9 * 60_000;
+    return new Date(Math.min(midnight, retryAt > now ? retryAt : now + fallback));
   }
 
   /**
@@ -303,6 +319,8 @@ class ApiUsageTracker {
   public hasQuota(providerId: string, allowReserved = false): boolean {
     const config = PROVIDER_QUOTAS[providerId];
     if (!config) return false;
+    // The durable reservation applies the new IST day even before a refresh.
+    if (this.lastSyncedDate !== this.getTodayDateStr()) return true;
     const info = this.inMemoryCache[providerId];
     const effectiveLimit = config.dailyLimit - (!allowReserved ? (config.dailyReserve || 0) : 0);
     if ((info?.usedToday || 0) >= effectiveLimit) return false;

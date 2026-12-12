@@ -62,24 +62,24 @@ export class IndianApiProviderAdapter extends BaseIpoProviderAdapter {
     }
 
     // One bulk request. On any error, leave existing Neon data untouched and
-    // wait for the next scheduled day instead of retrying.
+    // wait for the next scheduled run instead of retrying.
     const url = `${(process.env.INDIAN_API_BASE_URL || 'https://stock.indianapi.in').replace(/\/$/, '')}/ipo`;
     let response: Response;
     try {
       response = await fetch(url, { headers: { 'X-API-Key': key, Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
     } catch (error) {
-      await usageTracker.lockProvider(this.providerId, this.nextReset(), 'IndianAPI request failed; retry deferred until next IST day.');
+      await usageTracker.lockProvider(this.providerId, usageTracker.getProviderRetryAt(), 'IndianAPI request failed.');
       throw error;
     }
     if (!response.ok) {
-      await usageTracker.lockProvider(this.providerId, this.nextReset(), `IndianAPI HTTP ${response.status}; retry deferred until next IST day.`);
+      await usageTracker.lockProvider(this.providerId, usageTracker.getProviderRetryAt(response), `IndianAPI HTTP ${response.status}.`);
       throw new Error(`IndianAPI returned HTTP ${response.status}`);
     }
     let body: unknown;
     try {
       body = await response.json();
     } catch (error) {
-      await usageTracker.lockProvider(this.providerId, this.nextReset(), 'IndianAPI returned invalid JSON; retry deferred until next IST day.');
+      await usageTracker.lockProvider(this.providerId, usageTracker.getProviderRetryAt(), 'IndianAPI returned invalid JSON.');
       throw error;
     }
     return this.filterValidCategories(rows(body).map(({ row, bucket }) => this.normalize(row, bucket)).filter((item): item is NormalizedIpoPayload => item !== null));
@@ -98,18 +98,18 @@ export class IndianApiProviderAdapter extends BaseIpoProviderAdapter {
     try {
       response = await fetch(nameUrl, { headers: { 'X-API-Key': key, Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
     } catch (error) {
-      await usageTracker.lockProvider(this.providerId, this.nextReset(), 'IndianAPI quote request failed; no retries until next IST day.');
+      await usageTracker.lockProvider(this.providerId, usageTracker.getProviderRetryAt(), 'IndianAPI quote request failed.');
       throw error;
     }
     if (!response.ok) {
-      await usageTracker.lockProvider(this.providerId, this.nextReset(), `IndianAPI quote HTTP ${response.status}; no retries until next IST day.`);
+      await usageTracker.lockProvider(this.providerId, usageTracker.getProviderRetryAt(response), `IndianAPI quote HTTP ${response.status}.`);
       throw new Error(`IndianAPI quote returned HTTP ${response.status}`);
     }
     let body: unknown;
     try {
       body = await response.json();
     } catch (error) {
-      await usageTracker.lockProvider(this.providerId, this.nextReset(), 'IndianAPI quote returned invalid JSON; no retries until next IST day.');
+      await usageTracker.lockProvider(this.providerId, usageTracker.getProviderRetryAt(), 'IndianAPI quote returned invalid JSON.');
       throw error;
     }
 

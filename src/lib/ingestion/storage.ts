@@ -620,9 +620,15 @@ export async function saveIngestionDataToNeon(
       const merged = mergeSubscriptionSnapshot(latest, validation.data);
       if (latest && latest.snapshotTimestamp.getTime() === validation.data.snapshotTimestamp.getTime() &&
           Number(latest.totalSubscription) === Number(merged.totalSubscription) &&
-          Number(latest.qibSubscription || 0) === Number(merged.qibSubscription || 0) &&
-          Number(latest.niiSubscription || 0) === Number(merged.niiSubscription || 0) &&
-          Number(latest.retailSubscription || 0) === Number(merged.retailSubscription || 0)) continue;
+          latest.qibSubscription === merged.qibSubscription &&
+          latest.niiSubscription === merged.niiSubscription &&
+          latest.retailSubscription === merged.retailSubscription &&
+          latest.bNiiSubscription === merged.bNiiSubscription &&
+          latest.sNiiSubscription === merged.sNiiSubscription &&
+          latest.employeeSubscription === merged.employeeSubscription &&
+          latest.shareholderSubscription === merged.shareholderSubscription &&
+          latest.sharesOffered === merged.sharesOffered &&
+          latest.sharesBid === merged.sharesBid) continue;
 
       await db.insert(ipoSubscriptionHistory).values({
         ipoId: target.id, dataSourceId,

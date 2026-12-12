@@ -1,4 +1,4 @@
-import { neon } from '@neondatabase/serverless';
+import { neon, neonConfig } from '@neondatabase/serverless';
 import { drizzle } from 'drizzle-orm/neon-http';
 import * as schema from './schema';
 
@@ -18,6 +18,37 @@ if (!connectionString) {
     console.info('ℹ️ [Neon DB] DATABASE_URL is not set. Database queries require configuration in .env.local.');
   }
 }
+
+// Retry a bounded number of times while Neon wakes. Ambiguous transport and
+// gateway failures are safe to retry only for reads, never for SQL writes.
+neonConfig.fetchFunction = async (input: RequestInfo | URL, init?: RequestInit) => {
+  const readOnly = typeof init?.body === 'string' &&
+    /^\s*select\b/i.test(JSON.parse(init.body).query ?? '');
+  for (const delay of [0, 500, 1_500]) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    try {
+      const response = await fetch(input, init);
+      if (!delay || delay === 500) {
+        if (readOnly && [502, 503, 504].includes(response.status)) {
+          await response.body?.cancel();
+          continue;
+        }
+        if (response.status === 400) {
+          const error = await response.clone().json().catch(() => null) as { code?: string } | null;
+          // PostgreSQL rejected the connection before executing any SQL.
+          if (error?.code === '57P03') {
+            await response.body?.cancel();
+            continue;
+          }
+        }
+      }
+      return response;
+    } catch (error) {
+      if (!readOnly || delay === 1_500 || init?.signal?.aborted) throw error;
+    }
+  }
+  throw new Error('Neon connection retry exhausted');
+};
 
 // Neon HTTP driver instance with fallback dummy URL to avoid build-time crashes when DATABASE_URL is unconfigured
 const sql = neon(connectionString || 'postgres://placeholder:placeholder@localhost:5432/stub');

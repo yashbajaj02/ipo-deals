@@ -53,22 +53,18 @@ export class IpoGuruProviderAdapter extends BaseIpoProviderAdapter {
         signal: AbortSignal.timeout(30_000),
       });
     } catch (error) {
-      const [year, month, day] = usageTracker.getTodayDateStr().split('-').map(Number);
-      const resetAt = new Date(Date.UTC(year, month - 1, day + 1, -5, -30));
-      await usageTracker.lockProvider(this.providerId, resetAt, 'IPO Guru GMP request failed; retry deferred until next scheduled slot.');
+      await usageTracker.lockProvider(this.providerId, usageTracker.getProviderRetryAt(), 'IPO Guru GMP request failed.');
       throw error;
     }
 
     if (response.status === 429 || response.status === 402) {
-      const [year, month, day] = usageTracker.getTodayDateStr().split('-').map(Number);
-      const resetAt = new Date(Date.UTC(year, month - 1, day + 1, -5, -30));
-      await usageTracker.lockProvider(this.providerId, resetAt, `IPO Guru GMP HTTP ${response.status}; no retry until the next IST quota day.`);
+      const resetAt = usageTracker.getProviderRetryAt(response);
+      await usageTracker.lockProvider(this.providerId, resetAt, `IPO Guru GMP HTTP ${response.status}.`);
       throw new ProviderQuotaExceededError(this.providerId, resetAt, 'IPO Guru GMP quota was rejected.', response.status);
     }
     if (!response.ok) {
-      const [year, month, day] = usageTracker.getTodayDateStr().split('-').map(Number);
-      const resetAt = new Date(Date.UTC(year, month - 1, day + 1, -5, -30));
-      await usageTracker.lockProvider(this.providerId, resetAt, `IPO Guru GMP HTTP ${response.status}; retry deferred until next IST quota day.`);
+      const resetAt = usageTracker.getProviderRetryAt(response);
+      await usageTracker.lockProvider(this.providerId, resetAt, `IPO Guru GMP HTTP ${response.status}.`);
       throw new Error(`IPO Guru GMP endpoint returned HTTP ${response.status}`);
     }
 
