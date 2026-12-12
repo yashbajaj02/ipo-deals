@@ -164,9 +164,9 @@ test('Scheduler: paced research continuation cron maps to research mode', () => 
   }
 });
 
-test('Scheduler: consolidated research cron preserves IST cadence and ignores its extra slot', () => {
+test('Scheduler: consolidated research cron runs from the first IST slot', () => {
   const cron = '5,15,25,35,45,55 1-13 * * *';
-  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 1, 5) }).mode, 'noop');
+  assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 1, 5) }).mode, 'research');
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 1, 15) }).mode, 'research');
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 1, 25) }).mode, 'research');
   assert.equal(determineScheduledMode({ cron, type: 'cron', scheduledTime: Date.UTC(2026, 11, 10, 13, 45) }).mode, 'research');
@@ -208,7 +208,7 @@ test('Scheduler: 10:35 and 10:45 IST research slots both map correctly', () => {
 test('Scheduler: each configured production cron maps to its intended mode', () => {
   const cases: Array<{ cron: string; time: number; mode: string }> = [
     { cron: '0 1 * * *', time: Date.UTC(2026, 11, 11, 1, 0), mode: 'static' },
-    { cron: '5,15,25,35,45,55 1-13 * * *', time: Date.UTC(2026, 11, 11, 1, 5), mode: 'noop' },
+    { cron: '5,15,25,35,45,55 1-13 * * *', time: Date.UTC(2026, 11, 11, 1, 5), mode: 'research' },
     { cron: '5,15,25,35,45,55 1-13 * * *', time: Date.UTC(2026, 11, 11, 1, 15), mode: 'research' },
     { cron: '30 0,2,4,6,8,10,12,14,16,18 * * *', time: Date.UTC(2026, 11, 11, 0, 30), mode: 'gmp' },
     { cron: '0,35 12,18 * * *', time: Date.UTC(2026, 11, 11, 12, 0), mode: 'lifecycle' },

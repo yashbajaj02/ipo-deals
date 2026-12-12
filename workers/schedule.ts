@@ -36,9 +36,9 @@ export function determineScheduledMode(event: ScheduledEvent): ScheduledEvaluati
   if (cron === 'test' || cron === 'cleanup') {
     mode = 'cleanup';
   } else if (cron === '5,15,25,35,45,55 1-13 * * *') {
-    // Cloudflare cron fields are UTC. 01:05 UTC (06:35 IST) is the spare
-    // slot; the research run starts at 01:15 UTC (06:45 IST), then every 10m.
-    mode = utcHours === 1 && utcMinutes === 5 ? 'noop' : 'research';
+    // Cloudflare cron fields are UTC. Research runs every ten minutes from
+    // 01:05 UTC (06:35 IST) through 13:55 UTC (19:25 IST).
+    mode = 'research';
   } else if (
     cron === '15,25,35,45,55 1-13 * * *' ||
     cron === '15,25,35,45,55 1 * * *' ||
