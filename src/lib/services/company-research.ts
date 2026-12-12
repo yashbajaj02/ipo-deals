@@ -65,11 +65,13 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
     const needsVerifiedOffer = Boolean(row.rhpUrl || row.drhpUrl) &&
       [row.faceValue, row.freshIssueCrores, row.ofsCrores, row.listingExchange, row.registrar]
         .some((value) => value == null || value === '');
+    const pipelineChanged = row.aiModelVersion !== RESEARCH_PIPELINE_VERSION;
     return isCanonicalIpo(row) && (!options?.slug || row.slug === options.slug) &&
     (needsOverview || (needsVerifiedOffer && row.aiModelVersion !== RESEARCH_PIPELINE_VERSION)) &&
-    // A failed/insufficient attempt has its timestamp saved. Don't cycle back
-    // to that same issuer every 10-minute slot; retry it on the next IST day.
-    istDay(row.aiGeneratedAt) !== today;
+    // A model-pipeline change makes a same-day failed attempt eligible once
+    // under the new model. After that attempt records the current version,
+    // failed/insufficient rows wait until the next IST day instead of looping.
+    (pipelineChanged || istDay(row.aiGeneratedAt) !== today);
   });
   if (options?.slug && !rows.some((row) => row.slug === options.slug)) {
     result.error = `IPO slug not found or already has source-backed research: ${options.slug}`;

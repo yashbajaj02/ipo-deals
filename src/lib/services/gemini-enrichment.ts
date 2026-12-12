@@ -5,9 +5,12 @@ import { eq } from 'drizzle-orm';
 import { issueResearchFields, readIssueResearch, readResearchSummary, type ResearchSource } from '@/lib/data/research-summary';
 import { usageTracker } from '@/lib/ingestion/usage-tracker';
 
-const GEMINI_MODEL = 'gemini-2.5-flash';
-const GROQ_MODEL = 'compound-beta';
-export const RESEARCH_PIPELINE_VERSION = `${GEMINI_MODEL}>${GROQ_MODEL}>tavily-live-v5`;
+// 2.5 Flash is no longer available to new API projects. GPT-OSS 20B has
+// Groq's currently supported built-in browser_search tool; Compound aliases
+// are mapped to the retired groq/compound model for this account.
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const GROQ_MODEL = 'openai/gpt-oss-20b';
+export const RESEARCH_PIPELINE_VERSION = 'g35fl-lite>oss20b-browser>tavily-v6';
 let groqKeyCooldownUntil = 0;
 
 function nextIstanbulQuotaReset(): Date {
@@ -17,6 +20,11 @@ function nextIstanbulQuotaReset(): Date {
 
 function researchRetryAt(status: number, message: string): Date {
   if (status === 429 || status === 402 || (status === 403 && /quota|resource[_ ]exhausted|rate.?limit/i.test(message))) {
+    return nextIstanbulQuotaReset();
+  }
+  if (status === 404 && /model|not found|no longer available|does not exist/i.test(message)) {
+    // A bad model ID is a configuration failure, not a transient outage.
+    // Stop burning one request on every 10-minute IPO slot until quota reset.
     return nextIstanbulQuotaReset();
   }
   if (status >= 500) return new Date(Date.now() + 9 * 60 * 1000);
@@ -121,15 +129,41 @@ function isOfficialOfferDocument(source: ResearchSource): boolean {
 function readGroqSearchSources(message: Record<string, unknown>): ResearchSource[] {
   const sources: ResearchSource[] = [];
   const tools = Array.isArray(message.executed_tools) ? message.executed_tools : [];
-  for (const tool of tools) {
-    const output = typeof tool?.output === 'string' ? tool.output : '';
-    for (const match of output.matchAll(/(?:URL:\s*)(https:\/\/[^\s<>"')]+)/gi)) {
-      const url = match[1].replace(/[.,;]+$/, '');
+  const addUrlsFromText = (text: string) => {
+    for (const match of text.matchAll(/https?:\/\/[^\s<>"')\]}]+/gi)) {
+      const url = match[0].replace(/[.,;]+$/, '');
       if (/exa\.ai\/search/i.test(url)) continue;
-      const titleMatch = output.slice(Math.max(0, match.index! - 180), match.index).match(/#\s*([^\n]+)|\*\s*【\d†([^\n【]+?)(?:†[^】]+)?】/);
-      const title = titleMatch?.[1] || titleMatch?.[2] || new URL(url).hostname;
-      sources.push({ title: title.trim().slice(0, 150), url });
+      try {
+        const parsed = new URL(url);
+        sources.push({ title: parsed.hostname, url: parsed.href });
+      } catch { /* Ignore malformed search-result URLs. */ }
     }
+  };
+  const visitSearchResults = (value: unknown, depth = 0) => {
+    if (depth > 6 || !value) return;
+    if (typeof value === 'string') {
+      addUrlsFromText(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value.slice(0, 30)) visitSearchResults(item, depth + 1);
+      return;
+    }
+    if (typeof value !== 'object') return;
+    const record = value as Record<string, unknown>;
+    const rawUrl = [record.url, record.uri, record.href, record.link].find((item) => typeof item === 'string');
+    if (typeof rawUrl === 'string') {
+      const title = [record.title, record.name, record.display_name].find((item) => typeof item === 'string');
+      try {
+        sources.push({ title: typeof title === 'string' ? title.slice(0, 150) : new URL(rawUrl).hostname, url: rawUrl });
+      } catch { /* Ignore malformed browser-search results. */ }
+    }
+    for (const [key, child] of Object.entries(record)) {
+      if (/search|result|citation|source|output|content|reference|url/i.test(key)) visitSearchResults(child, depth + 1);
+    }
+  };
+  for (const tool of tools) {
+    visitSearchResults(tool);
   }
   return readModelSources(sources);
 }
@@ -318,7 +352,10 @@ async function requestGroqFallback(
           temperature: 0.2,
           max_completion_tokens: 2048,
           stream: false,
-          compound_custom: { tools: { enabled_tools: ['web_search', 'visit_website'] } },
+          reasoning_effort: 'low',
+          citation_options: 'enabled',
+          tool_choice: 'required',
+          tools: [{ type: 'browser_search' }],
           messages: [
             { role: 'user', content: `Do one targeted web search for the exact issuer ${companyName}. Inspect at most one official offer document and one official issuer profile, then stop; do not repeat searches. Use the supplied IPO name and available issue particulars only to identify the issuer. Return a concise 3–4 sentence company and sector overview in JSON only: {"text":"...","issue":{"field":{"value":"...","approximate":true}},"sources":[{"title":"...","url":"https://..."}],"rhpUrl":"...","drhpUrl":"..."}. Missing fields: ${missing.filter((field) => field !== 'text').join(', ')}. Include only exact URLs actually returned by browser search; do not invent sources or facts. Omit unknowns.` },
           ],
@@ -682,5 +719,6 @@ CRITICAL GROUNDING RULES:
     // invocations cannot spend more provider calls on this IPO the same day.
     await db.update(ipos).set({ aiSourceHash: sourceHash, aiGeneratedAt: now, aiModelVersion: RESEARCH_PIPELINE_VERSION.slice(0, 50) }).where(eq(ipos.id, ipoId));
   }
-  return { aiDescription: null, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: now, status: 'FALLBACK_ERROR', error: geminiError || groqResult?.error || tavilyResult?.error || 'No provider returned verifiable research' };
+  const providerErrors = [geminiError, groqResult?.error, tavilyResult?.error].filter(Boolean);
+  return { aiDescription: null, aiSourceHash: sourceHash, aiModelVersion: RESEARCH_PIPELINE_VERSION, aiGeneratedAt: now, status: 'FALLBACK_ERROR', error: providerErrors.join(' | ') || 'No provider returned verifiable research' };
 }
