@@ -47,7 +47,7 @@ export async function saveMarketQuoteSnapshot(quotes: Map<string, IpoMarketQuote
       }
     }
 
-    if (!quote.ltp || quote.ltp <= 0) continue;
+    if (options.captureListingPrice || !quote.ltp || quote.ltp <= 0) continue;
     const [existing] = await db.select().from(ipoMarketQuotes).where(eq(ipoMarketQuotes.ipoId, ipoId)).limit(1);
     if (existing && lastUpdated.getTime() < existing.lastUpdated.getTime()) continue;
 

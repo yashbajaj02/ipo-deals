@@ -22,8 +22,6 @@ function isStaticResearchComplete(row: {
   ofsCrores: unknown;
   listingExchange: string | null;
   registrar: string | null;
-  officialWebsite: string | null;
-  logoUrl: string | null;
 }): boolean {
   const summary = readResearchSummary(row.aiDescription);
   const fieldCached = (dbValue: unknown, researchValue?: { value: string }) => hasValue(dbValue) || hasValue(researchValue?.value);
@@ -34,8 +32,7 @@ function isStaticResearchComplete(row: {
     fieldCached(row.freshIssueCrores, summary.issue?.freshIssue) &&
     fieldCached(row.ofsCrores, summary.issue?.offerForSale) &&
     fieldCached(row.listingExchange, summary.issue?.listingExchange) &&
-    fieldCached(row.registrar, summary.issue?.registrar) &&
-    (hasValue(row.officialWebsite) || hasValue(row.logoUrl));
+    fieldCached(row.registrar, summary.issue?.registrar);
 }
 
 function sleep(ms: number): Promise<void> {

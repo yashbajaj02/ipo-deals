@@ -12,7 +12,7 @@ import { usageTracker, ProviderUsageReport } from './usage-tracker';
 import { recalculateAllIpoActionScores } from '@/lib/services/ipo-action-engine';
 import { db, isDatabaseConfigured } from '@/db';
 import { ipos, ipoDates, ipoListingResults, ingestionLogs } from '@/db/schema';
-import { and, desc, eq, gte, inArray, lte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lt, lte, or, sql } from 'drizzle-orm';
 import { cleanupExpiredIpoData } from '@/lib/data/retention';
 import { getDaysPriorIST, getISTDateString } from '@/lib/data/ipos';
 import { isListingCaptureWindow } from '@/lib/ipo-prices';
@@ -440,18 +440,19 @@ export class FallbackProviderService {
         )).orderBy(ipos.id).limit(7)
       : [];
 
-    const listed = await db.select(quoteTarget).from(ipos)
+    const cmpTargets = mode === 'cmp' ? await db.select(quoteTarget).from(ipos)
       .innerJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
       .where(and(
         eq(ipos.isArchived, false),
         eq(ipos.status, 'LISTED'),
         gte(ipoDates.listingDate, getDaysPriorIST(today, 15)),
-        lte(ipoDates.listingDate, today),
-      )).orderBy(ipos.id);
+        getISTTimeString(fetchedAt) < '11:30'
+          ? lt(ipoDates.listingDate, today)
+          : lte(ipoDates.listingDate, today),
+      )).orderBy(ipos.id) : [];
 
     // Listing capture runs separately at 10:15 IST. Keep it to IPOs listing
     // today; CMP refreshes run only at their four configured market slots.
-    const cmpTargets = mode === 'cmp' ? listed : [];
     const listingIds = new Set(listingTargets.map((ipo) => ipo.id));
     const slot = Math.floor(fetchedAt.getTime() / (2 * 60 * 60 * 1000));
     const cmpBatch = Array.from({ length: Math.min(2, cmpTargets.length) }, (_, i) =>
@@ -469,7 +470,7 @@ export class FallbackProviderService {
         break;
       }
     }
-    if (quotes.size) await saveMarketQuoteSnapshot(quotes, { captureListingPrice: listingTargets.length > 0 });
+    if (quotes.size) await saveMarketQuoteSnapshot(quotes, { captureListingPrice: mode === 'listing' });
     details.savedQuotes = quotes.size;
     if (errors.length) details.errors = errors;
     return { success: quotes.size > 0 || errors.length === 0, providerUsed: quotes.size ? 'indian_api' : 'none', fallbackOccurred: false, recordsProcessed: quotes.size, timestamp: fetchedAt, details };

@@ -297,10 +297,10 @@ async function requestGroqFallback(
   sourceContext: string,
 ): Promise<{ text?: string; issue?: Record<string, { value: string; approximate: boolean }>; strengths?: string[]; risks?: string[]; officialDomain?: string; sources: ResearchSource[]; rhpUrl?: string; drhpUrl?: string; model: string; keyIndex: number; error?: string } | null> {
   if (!missing.length) return null;
-  const boundedContext = sourceContext.length > 4_000
-    ? `${sourceContext.slice(0, 2_000)}\n[Middle context shortened.]\n${sourceContext.slice(-2_000)}`
-    : sourceContext;
-  const companyName = boundedContext.match(/^Company name:\s*(.+)$/im)?.[1]?.trim() || boundedContext.split('\n')[0];
+  const companyName = (sourceContext.match(/^Company name:[ \t]*(.+)$/im)?.[1] || sourceContext.split('\n')[0]).trim().slice(0, 180);
+  const knownFacts = sourceContext.split('\n').slice(1).map((line) => line.slice(0, 220)).join('\n');
+  const instructions = `Use one targeted browser search for "${companyName}" and its IPO prospectus. Prefer official filings. Return compact JSON only: {"text":"","strengths":[],"risks":[],"official_domain":"","issue":{"field":{"value":"","approximate":false}},"sources":[{"title":"","url":""}],"rhpUrl":"","drhpUrl":""}. Missing fields: ${missing.join(', ')}. Use up to two source URLs returned by search, two short sentences for the overview, and up to two short entries per list. Omit unknowns. Do not quote source passages. Known facts for identification:\n`;
+  const prompt = instructions + knownFacts.slice(0, Math.max(0, 3500 - instructions.length));
   const keys = [process.env.GROQ_API_KEY].filter((key): key is string => Boolean(key));
   let lastError = 'Groq returned no research';
   const collected: { text?: string; issue: Record<string, { value: string; approximate: boolean }>; strengths?: string[]; risks?: string[]; officialDomain?: string; sources: ResearchSource[]; rhpUrl?: string; drhpUrl?: string; keyIndex: number } = {
@@ -322,7 +322,7 @@ async function requestGroqFallback(
       break;
     }
     try {
-      console.info('[IPO Research] Sending Groq request:', JSON.stringify({ keyIndex: index + 1, model: GROQ_MODEL, contextCharacters: boundedContext.length, missingCount: missing.length }));
+      console.info('[IPO Research] Sending Groq request:', JSON.stringify({ keyIndex: index + 1, model: GROQ_MODEL, promptCharacters: prompt.length, missingCount: missing.length }));
       const reserved = await usageTracker.reserveRequest('groq', { details: { endpoint: 'chat/completions', model: GROQ_MODEL, keyIndex: 1 } });
       if (!reserved) {
         lastError = 'Groq Neon quota or pacing gate is active';
@@ -344,7 +344,7 @@ async function requestGroqFallback(
           tool_choice: 'required',
           tools: [{ type: 'browser_search' }],
           messages: [
-            { role: 'user', content: `Search for ${companyName}; confirm the exact issuer from official sources. Return one JSON object: {"text":"3–4 sentence factual company profile","strengths":["verified fact"],"risks":["verified fact"],"official_domain":"verified issuer domain or null","issue":{"field":{"value":"...","approximate":true}},"sources":[{"title":"...","url":"https://..."}],"rhpUrl":"...","drhpUrl":"..."}. Fill only facts supported by retrieved sources. Fill only these missing fields: ${missing.join(', ')}. Use only exact source URLs returned by browser search; omit unknowns and recommendations.` },
+            { role: 'user', content: prompt },
           ],
         }),
       });
