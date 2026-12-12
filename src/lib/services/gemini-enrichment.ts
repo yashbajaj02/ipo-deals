@@ -10,7 +10,7 @@ import { usageTracker } from '@/lib/ingestion/usage-tracker';
 // are mapped to the retired groq/compound model for this account.
 const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const GROQ_MODEL = 'openai/gpt-oss-20b';
-export const RESEARCH_PIPELINE_VERSION = 'g35fl-lite>oss20b-browser>tavily-v6';
+export const RESEARCH_PIPELINE_VERSION = 'g35fl-lite>oss20b-browser>tavily-v7';
 let groqKeyCooldownUntil = 0;
 
 function nextIstanbulQuotaReset(): Date {
@@ -353,7 +353,6 @@ async function requestGroqFallback(
           max_completion_tokens: 2048,
           stream: false,
           reasoning_effort: 'low',
-          citation_options: 'enabled',
           tool_choice: 'required',
           tools: [{ type: 'browser_search' }],
           messages: [
