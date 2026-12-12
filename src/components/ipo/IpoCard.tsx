@@ -145,8 +145,8 @@ export function IpoCard({ ipo, isListedView, saved, onToggleSave }: IpoCardProps
   // fallback; never fabricate listing or CMP values.
   const issuePrice = ipo.listing?.issuePrice ?? ipo.issuePrice ??
     (ipo.status === 'LISTED' ? ipo.priceBandMax : undefined);
-  const listingData = formatPriceReturn(ipo.listing?.listingPrice, issuePrice);
-  const currentData = formatPriceReturn(ipo.marketQuote?.ltp, issuePrice);
+  const listingData = formatPriceReturn(ipo.listing?.listingPrice, ipo.priceBandMax);
+  const currentData = formatPriceReturn(ipo.marketQuote?.ltp, ipo.priceBandMax);
 
   // Timeline events: Strictly Open, Close, Allotment, Refund, Listing
   const timelineEvents = [

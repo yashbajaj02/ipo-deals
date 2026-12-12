@@ -1,4 +1,4 @@
-import { isBeforeListing } from '@/lib/ipo-prices';
+import { gainFromUpperPriceBand, isBeforeListing } from '@/lib/ipo-prices';
 import { getISTTimeString } from '@/lib/ingestion/offer-window';
 import { getIpoFeedStage, getPastIpoDate } from '@/lib/ipo-feed-stage';
 import { db, isDatabaseConfigured } from '@/db';
@@ -531,10 +531,7 @@ export async function getIposFromDatabaseOrFallback(): Promise<IpoItem[]> {
             ? {
                 issuePrice: Number(l.issuePrice) > 0 ? Number(l.issuePrice) : undefined,
                 listingPrice: Number(l.listingPrice),
-                gainLossPercent:
-                  l.issuePrice != null && Number(l.issuePrice) > 0
-                    ? ((Number(l.listingPrice) - Number(l.issuePrice)) / Number(l.issuePrice)) * 100
-                    : undefined,
+                gainLossPercent: gainFromUpperPriceBand(Number(l.listingPrice), priceBandMax),
                 finalGmp: l.finalGmpBeforeListing != null && !isNaN(Number(l.finalGmpBeforeListing)) ? Number(l.finalGmpBeforeListing) : undefined,
                 gmpVariance: l.gmpVsActualVariance != null && !isNaN(Number(l.gmpVsActualVariance)) ? Number(l.gmpVsActualVariance) : undefined,
               }
@@ -895,10 +892,7 @@ export async function getRecentPastIpos(options?: {
           ? {
               issuePrice: Number(l.issuePrice) > 0 ? Number(l.issuePrice) : undefined,
               listingPrice: Number(l.listingPrice),
-              gainLossPercent:
-                l.issuePrice != null && Number(l.issuePrice) > 0
-                  ? ((Number(l.listingPrice) - Number(l.issuePrice)) / Number(l.issuePrice)) * 100
-                  : undefined,
+              gainLossPercent: gainFromUpperPriceBand(Number(l.listingPrice), priceBandMax),
               finalGmp: l.finalGmpBeforeListing != null && !isNaN(Number(l.finalGmpBeforeListing)) ? Number(l.finalGmpBeforeListing) : undefined,
               gmpVariance: l.gmpVsActualVariance != null && !isNaN(Number(l.gmpVsActualVariance)) ? Number(l.gmpVsActualVariance) : undefined,
             }

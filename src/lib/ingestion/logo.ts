@@ -190,6 +190,7 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
       JOIN ipo_dates AS d ON d.ipo_id = i.id
       CROSS JOIN ist_today AS t
       WHERE i.is_archived = FALSE
+        AND i.category IN ('MAINBOARD', 'SME')
         AND i.logo_url IS NULL
         AND i.official_website IS NOT NULL
         AND (
@@ -237,6 +238,7 @@ export async function refreshNextIpoLogo(options?: { slug?: string; retryNotFoun
   );
   const activeTarget = and(
     eq(ipos.isArchived, false),
+    inArray(ipos.category, ['MAINBOARD', 'SME']),
     eligibleLogoWindow,
     isNull(ipos.logoUrl),
     isNotNull(ipos.officialWebsite),

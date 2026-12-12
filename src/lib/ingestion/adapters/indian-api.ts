@@ -2,6 +2,7 @@ import { BaseIpoProviderAdapter } from './base';
 import { NormalizedGmpPayload, NormalizedIpoPayload, NormalizedSubscriptionPayload, ProviderQuotaExceededError, ProviderUnavailableError } from '../types';
 import { usageTracker } from '../usage-tracker';
 import type { IpoMarketQuote } from '@/types/ipo';
+import { isListingCaptureWindow } from '@/lib/ipo-prices';
 import { normalizeCompanyIdentity } from '../canonical';
 
 type Row = Record<string, unknown>;
@@ -85,13 +86,15 @@ export class IndianApiProviderAdapter extends BaseIpoProviderAdapter {
     return this.filterValidCategories(rows(body).map(({ row, bucket }) => this.normalize(row, bucket)).filter((item): item is NormalizedIpoPayload => item !== null));
   }
 
-  async fetchCurrentPrice(companyName: string, symbol?: string | null): Promise<IpoMarketQuote | null> {
+  async fetchCurrentPrice(companyName: string, symbol?: string | null, listingIpoId?: string): Promise<IpoMarketQuote | null> {
     const key = process.env.INDIAN_API_KEY?.trim();
     if (!key) throw new ProviderUnavailableError(this.providerId, 'INDIAN_API_KEY is not configured.');
     if (!usageTracker.hasQuota(this.providerId)) throw new ProviderQuotaExceededError(this.providerId, this.nextReset(), 'IndianAPI daily cap reached.');
     const nameUrl = new URL(`${(process.env.INDIAN_API_BASE_URL || 'https://stock.indianapi.in').replace(/\/$/, '')}/stock`);
     nameUrl.searchParams.set('name', companyName);
-    const reserved = await usageTracker.reserveRequest(this.providerId, { details: { endpoint: 'stock', symbol: symbol || null } });
+    if (listingIpoId && !isListingCaptureWindow(new Date())) return null;
+    const reserved = await usageTracker.reserveRequest(this.providerId, { details: { endpoint: 'stock', symbol: symbol || null }, listingIpoId });
+    if (listingIpoId && (!reserved || !isListingCaptureWindow(new Date()))) return null;
     if (!reserved) throw new ProviderQuotaExceededError(this.providerId, this.nextReset(), 'IndianAPI daily cap reached.');
 
     let response: Response;
@@ -116,7 +119,10 @@ export class IndianApiProviderAdapter extends BaseIpoProviderAdapter {
     const row = body && typeof body === 'object' ? body as Row : {};
     const current = row.currentPrice && typeof row.currentPrice === 'object' ? row.currentPrice as Row : {};
     const price = number(current.NSE) ?? number(current.BSE);
-    if (!price) return null;
+    const listingPrice = listingIpoId
+      ? number(row.listingPrice ?? row.listing_price ?? row.openingPrice ?? row.opening_price ?? row.open) ?? undefined
+      : undefined;
+    if (!price && !listingPrice) return null;
 
     // This endpoint searches by name. Reject weak or unrelated matches rather
     // than risk putting another issuer's market price on an IPO card.
@@ -132,8 +138,8 @@ export class IndianApiProviderAdapter extends BaseIpoProviderAdapter {
     const changePercent = row.percentChange != null && Number.isFinite(Number(row.percentChange)) ? Number(row.percentChange) : undefined;
     return {
       source: 'IndianAPI',
-      ltp: price,
-      listingPrice: number(row.listingPrice ?? row.listing_price ?? row.openingPrice ?? row.opening_price ?? row.open) ?? undefined,
+      ltp: price ?? 0,
+      listingPrice,
       changePercent,
       lastUpdated: new Date().toISOString(),
     };
@@ -155,8 +161,6 @@ export class IndianApiProviderAdapter extends BaseIpoProviderAdapter {
     const category = row.is_sme === true || row.is_sme === 'true' || row.is_sme === 1 || String(row.issue_type || row.issueType || '').toLowerCase().includes('sme') ? 'SME' : 'MAINBOARD';
     const documentUrl = text(row.document_url) || text(row.documentUrl);
     const issueSizeCrores = nonNegativeNumber(row.issue_size_cr ?? row.issueSizeCrores ?? row.issue_size ?? row.issueSize);
-    const rawListingGain = row.listing_gains ?? row.listing_gain_pct ?? row.listingGainPct;
-    const listingGainPct = rawListingGain == null || rawListingGain === '' ? null : Number(String(rawListingGain).replace(/[% ,]/g, ''));
     const events = Array.isArray(row.schedule) ? row.schedule as Array<{ event?: unknown; date?: unknown }> : [];
     const eventDate = (kind: string) => {
       const match = events.find((event) => String(event.event || '').toLowerCase().includes(kind));
@@ -165,7 +169,6 @@ export class IndianApiProviderAdapter extends BaseIpoProviderAdapter {
     const timeline = row.timeline && typeof row.timeline === 'object' ? row.timeline as Row : {};
     return {
       companyName, symbol, isin, slug, status, category,
-      listingGainPct: Number.isFinite(listingGainPct) ? listingGainPct : null,
       priceBandMin: number(row.min_price ?? row.minimumPrice),
       priceBandMax: number(row.max_price ?? row.maximumPrice),
       issuePrice: number(row.issue_price ?? row.issuePrice),

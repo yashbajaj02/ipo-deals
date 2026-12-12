@@ -1,5 +1,5 @@
 import { db, isDatabaseConfigured } from '@/db';
-import { ingestionLogs, dataSources } from '@/db/schema';
+import { ingestionLogs, dataSources, ipoListingResults } from '@/db/schema';
 import { gte, desc, eq, sql } from 'drizzle-orm';
 
 /**
@@ -358,7 +358,7 @@ class ApiUsageTracker {
    */
   public async reserveRequest(
     providerId: string,
-    meta?: { details?: Record<string, unknown> },
+    meta?: { details?: Record<string, unknown>; listingIpoId?: string },
     allowReserved = false
   ): Promise<boolean> {
     const config = PROVIDER_QUOTAS[providerId];
@@ -377,24 +377,25 @@ class ApiUsageTracker {
       reservation: 'atomic',
       dailyLimit: config.dailyLimit,
       ...meta?.details,
+      ...(meta?.listingIpoId ? { listingIpoId: meta.listingIpoId } : {}),
     };
 
     try {
-      const result = await db.execute(sql`
-        WITH locked AS MATERIALIZED (
-          SELECT pg_advisory_xact_lock(hashtext(${providerId}))
-        ), usage AS (
+      const [, result] = await db.batch([
+        db.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${providerId}))`),
+        db.execute(sql`
+        WITH usage AS (
           SELECT
             COUNT(*)::int AS used,
             MAX(l.created_at) AS last_request_at,
             COUNT(*) FILTER (WHERE l.created_at >= ${new Date(now.getTime() - 60_000)})::int AS recent_minute
-          FROM ${ingestionLogs} l, locked
+          FROM ${ingestionLogs} l
           WHERE l.created_at >= ${todayStart}
             AND l.details->>'providerId' = ${providerId}
             AND l.details->>'action' = 'external_api_call'
         ), active_lockout AS (
           SELECT MAX(NULLIF(l.details->>'lockedUntil', '')::timestamptz) AS locked_until
-          FROM ${ingestionLogs} l, locked
+          FROM ${ingestionLogs} l
           WHERE l.details->>'providerId' = ${providerId}
             AND l.status = 'RATE_LIMITED'
             AND NULLIF(l.details->>'lockedUntil', '')::timestamptz > ${now}
@@ -411,13 +412,27 @@ class ApiUsageTracker {
             AND (usage.last_request_at IS NULL OR usage.last_request_at <= ${new Date(now.getTime() - config.minIntervalSeconds * 1000)})
             AND usage.recent_minute < ${config.requestsPerMinute ?? 2147483647}
             AND active_lockout.locked_until IS NULL
+            ${meta?.listingIpoId ? sql`
+              AND NOT EXISTS (
+                SELECT 1 FROM ${ingestionLogs} l
+                WHERE l.created_at >= ${todayStart}
+                  AND l.status = 'REQUEST_DISPATCHED'
+                  AND l.details->>'providerId' = ${providerId}
+                  AND l.details->>'listingIpoId' = ${meta.listingIpoId}
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM ${ipoListingResults}
+                WHERE ${ipoListingResults.ipoId} = ${meta.listingIpoId}
+                  AND ${ipoListingResults.listingPrice} > 0
+              )` : sql``}
           RETURNING id
         )
         SELECT usage.used AS used_before, usage.last_request_at, usage.recent_minute,
           active_lockout.locked_until,
           (SELECT COUNT(*)::int FROM inserted) AS reserved
         FROM usage CROSS JOIN active_lockout
-      `);
+        `),
+      ]);
       const row = (result.rows?.[0] ?? {}) as {
         used_before?: number | string;
         last_request_at?: Date | string | null;

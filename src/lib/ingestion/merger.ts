@@ -111,7 +111,7 @@ export function mergeIpoRecord(
     isArchived: existing?.isArchived ?? false,
     currentMarketPrice: incoming.currentPrice != null && Number(incoming.currentPrice) > 0 ? String(incoming.currentPrice) : (existing?.currentMarketPrice ?? null),
     currentGainPct: incoming.currentPrice != null && existing?.priceBandMax && Number(existing.priceBandMax) > 0 ? String(((Number(incoming.currentPrice) - Number(existing.priceBandMax)) / Number(existing.priceBandMax)) * 100) : (existing?.currentGainPct ?? null),
-    listingGainPct: incoming.listingGainPct != null ? String(incoming.listingGainPct) : (existing?.listingGainPct ?? null),
+    listingGainPct: existing?.listingGainPct ?? null,
     slug: incoming.slug,
     category: incoming.category && incoming.category !== 'UNKNOWN'
       ? incoming.category
@@ -123,8 +123,8 @@ export function mergeIpoRecord(
     priceBandMax: incoming.priceBandMax != null && !isNaN(Number(incoming.priceBandMax))
       ? String(incoming.priceBandMax)
       : (existing?.priceBandMax ?? null),
-    lotSize: existing?.status === 'LISTED' && Number(existing.lotSize) > 0
-      ? existing.lotSize!
+    lotSize: existing?.lotSize != null && existing.lotSize > 0
+      ? existing.lotSize
       : (incoming.lotSize && incoming.lotSize > 0 ? incoming.lotSize : existing?.lotSize ?? null),
     issueSizeCrores: incoming.issueSizeCrores != null && !isNaN(Number(incoming.issueSizeCrores))
       ? String(incoming.issueSizeCrores)

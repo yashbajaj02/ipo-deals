@@ -704,8 +704,8 @@ export default function IpoDetailPage({ params }: PageProps) {
                 <dl className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
                   {[
                     { label: 'Issue Price', result: formatPriceReturn(currentIpo.listing?.issuePrice ?? currentIpo.issuePrice) },
-                    { label: 'Listing Price', result: formatPriceReturn(currentIpo.listing?.listingPrice, currentIpo.listing?.issuePrice ?? currentIpo.issuePrice) },
-                    { label: 'Current Price', result: formatPriceReturn(currentIpo.marketQuote?.ltp, currentIpo.listing?.issuePrice ?? currentIpo.issuePrice) },
+                    { label: 'Listing Price', result: formatPriceReturn(currentIpo.listing?.listingPrice, currentIpo.priceBandMax) },
+                    { label: 'Current Price', result: formatPriceReturn(currentIpo.marketQuote?.ltp, currentIpo.priceBandMax) },
                   ].map(({ label, result }) => (
                     <div key={label} className="p-2.5 bg-slate-50 dark:bg-[#121826] rounded-xl">
                       <dt className="ipo-muted">{label}</dt>

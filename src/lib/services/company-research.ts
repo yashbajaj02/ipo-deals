@@ -126,10 +126,23 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
   }
   if (!missing.length) return result;
 
-  missing.sort((a, b) => Number(b.category === 'MAINBOARD') - Number(a.category === 'MAINBOARD'));
   const slot = Math.floor(Date.now() / (10 * 60 * 1000));
-  const startIndex = slot % missing.length;
-  const candidates = Array.from({ length: Math.min(MAX_RESEARCH_IPOS_PER_RUN, missing.length) }, (_, index) => missing[(startIndex + index) % missing.length]);
+  const boards = slot % 2 === 0 ? ['MAINBOARD', 'SME'] : ['SME', 'MAINBOARD'];
+  const queues = boards.map((board) => {
+    const rows = missing.filter((row) => row.category === board)
+      .sort((a, b) => a.slug.localeCompare(b.slug));
+    if (rows.length === 0) return rows;
+    const start = Math.floor(slot / 2) % rows.length;
+    return [...rows.slice(start), ...rows.slice(0, start)];
+  });
+  const candidates: typeof missing = [];
+  while (candidates.length < Math.min(MAX_RESEARCH_IPOS_PER_RUN, missing.length)) {
+    for (const queue of queues) {
+      const candidate = queue.shift();
+      if (candidate) candidates.push(candidate);
+      if (candidates.length === MAX_RESEARCH_IPOS_PER_RUN) break;
+    }
+  }
   result.deferred = missing.length - candidates.length;
 
   for (const [index, company] of candidates.entries()) {

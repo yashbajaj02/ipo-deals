@@ -11,10 +11,11 @@ import { saveIngestionDataToNeon, recordIngestionFailureLog } from './storage';
 import { usageTracker, ProviderUsageReport } from './usage-tracker';
 import { recalculateAllIpoActionScores } from '@/lib/services/ipo-action-engine';
 import { db, isDatabaseConfigured } from '@/db';
-import { ipos, ipoDates, ingestionLogs } from '@/db/schema';
+import { ipos, ipoDates, ipoListingResults, ingestionLogs } from '@/db/schema';
 import { and, desc, eq, gte, inArray, lte, or, sql } from 'drizzle-orm';
 import { cleanupExpiredIpoData } from '@/lib/data/retention';
 import { getDaysPriorIST, getISTDateString } from '@/lib/data/ipos';
+import { isListingCaptureWindow } from '@/lib/ipo-prices';
 import { saveMarketQuoteSnapshot } from '@/lib/data/market-quote-snapshot';
 import { getISTTimeString, isSubscriptionOfferOpen } from './offer-window';
 import { getNextIpoAlertsPage } from './page-rotation';
@@ -426,38 +427,49 @@ export class FallbackProviderService {
       return { success: false, providerUsed: 'none', fallbackOccurred: false, recordsProcessed: 0, timestamp: fetchedAt, details };
     }
 
-    const listedQuery = db.select({ id: ipos.id, companyName: ipos.companyName, symbol: ipos.symbol, listingDate: ipoDates.listingDate })
-      .from(ipos)
-      .innerJoin(ipoDates, eq(ipoDates.ipoId, ipos.id));
-    const listed = mode === 'listing'
-      ? await listedQuery.where(and(eq(ipoDates.listingDate, today), or(eq(ipos.status, 'LISTED'), eq(ipos.status, 'CLOSED'))))
-      : await listedQuery.where(and(eq(ipos.status, 'LISTED'), gte(ipoDates.listingDate, getDaysPriorIST(today, 15)), lte(ipoDates.listingDate, today)));
-    const targets = mode === 'listing' ? listed.filter((ipo) => String(ipo.listingDate) === today) : listed;
-    if (!targets.length) {
-      details.skipped = mode === 'listing' ? 'No IPOs listed today' : 'No IPOs listed in the 15-day window';
-      return { success: true, providerUsed: 'none', fallbackOccurred: false, recordsProcessed: 0, timestamp: fetchedAt, details };
-    }
+    const quoteTarget = { id: ipos.id, companyName: ipos.companyName, symbol: ipos.symbol };
+    const listingTargets = mode === 'listing' && isListingCaptureWindow(fetchedAt)
+      ? await db.select(quoteTarget).from(ipos)
+        .innerJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
+        .leftJoin(ipoListingResults, eq(ipoListingResults.ipoId, ipos.id))
+        .where(and(
+          eq(ipos.isArchived, false),
+          eq(ipoDates.listingDate, today),
+          inArray(ipos.status, ['LISTED', 'CLOSED']),
+          sql`COALESCE(${ipoListingResults.listingPrice}, 0) <= 0`,
+        )).orderBy(ipos.id).limit(7)
+      : [];
 
-    // IndianAPI's endpoint is per company. The schedule budgets up to seven
-    // listing-day snapshots, two per CMP run, and one catalog request:
-    // 7 + (4 x 2) + 1 = the 16-request app-side daily ceiling.
+    const listed = await db.select(quoteTarget).from(ipos)
+      .innerJoin(ipoDates, eq(ipoDates.ipoId, ipos.id))
+      .where(and(
+        eq(ipos.isArchived, false),
+        eq(ipos.status, 'LISTED'),
+        gte(ipoDates.listingDate, getDaysPriorIST(today, 15)),
+        lte(ipoDates.listingDate, today),
+      )).orderBy(ipos.id);
+
+    // The 09:30 job captures opening prices and runs the first CMP refresh.
+    // A listing request also supplies CMP, so don't request that issuer twice.
+    const listingIds = new Set(listingTargets.map((ipo) => ipo.id));
+    const cmpTargets = listed.filter((ipo) => !listingIds.has(ipo.id));
     const slot = Math.floor(fetchedAt.getTime() / (2 * 60 * 60 * 1000));
-    const start = mode === 'listing' ? 0 : (slot * 2) % targets.length;
-    const batch = mode === 'listing' ? targets.slice(0, 7) : Array.from({ length: Math.min(2, targets.length) }, (_, i) => targets[(start + i) % targets.length]);
+    const cmpBatch = Array.from({ length: Math.min(2, cmpTargets.length) }, (_, i) =>
+      cmpTargets[(slot * 2 + i) % cmpTargets.length]);
     const quotes = new Map<string, import('@/types/ipo').IpoMarketQuote>();
     const errors: string[] = [];
-    for (const ipo of batch) {
+    for (const ipo of [...listingTargets, ...cmpBatch]) {
       if (!usageTracker.hasQuota(this.indianApi.providerId)) break;
+      const listingIpoId = listingIds.has(ipo.id) ? ipo.id : undefined;
       try {
-        const quote = await this.indianApi.fetchCurrentPrice(ipo.companyName, ipo.symbol);
+        const quote = await this.indianApi.fetchCurrentPrice(ipo.companyName, ipo.symbol, listingIpoId);
         if (quote) quotes.set(ipo.id, quote);
       } catch (error) {
         errors.push(`${ipo.companyName}: ${error instanceof Error ? error.message : String(error)}`);
         break;
       }
     }
-    // The snapshot writer only captures an opening price on the listing day.
-    if (quotes.size) await saveMarketQuoteSnapshot(quotes, { captureListingPrice: true });
+    if (quotes.size) await saveMarketQuoteSnapshot(quotes, { captureListingPrice: listingTargets.length > 0 });
     details.savedQuotes = quotes.size;
     if (errors.length) details.errors = errors;
     return { success: quotes.size > 0 || errors.length === 0, providerUsed: quotes.size ? 'indian_api' : 'none', fallbackOccurred: false, recordsProcessed: quotes.size, timestamp: fetchedAt, details };

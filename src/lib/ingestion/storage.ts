@@ -10,7 +10,6 @@ import {
   dataSources,
   ipoGmpHistory,
   ipoSubscriptionHistory,
-  ipoListingResults,
   ingestionLogs,
   ipoStagingRecords,
 } from '@/db/schema';
@@ -30,7 +29,6 @@ import {
   mergeIpoDates,
   mergeSubscriptionSnapshot,
   mergeGmpSnapshot,
-  mergeListingResults,
 } from './merger';
 import { DOCUMENT_FIELDS, isCanonicalIpo, isOfficialDocumentPayload, normalizeCompanyIdentity, stageFingerprint, type IpoSourceMetadata } from './canonical';
 import { getISTTimeString, isSubscriptionOfferOpen } from './offer-window';
@@ -507,39 +505,6 @@ export async function saveIngestionDataToNeon(
             creditToDematDate: mergedDates.creditToDematDate,
             listingDate: mergedDates.listingDate,
             updatedAt: fetchedAt,
-          });
-        }
-      }
-
-      // 3. Field-level non-destructive merge of Listing Results
-      if (upsertedIpo && item.listingPrice != null && !isNaN(item.listingPrice) && item.listingPrice > 0) {
-        const [existingListing] = await db
-          .select()
-          .from(ipoListingResults)
-          .where(eq(ipoListingResults.ipoId, upsertedIpo.id))
-          .limit(1);
-
-        const mergedListing = mergeListingResults(existingListing, {
-          issuePrice: item.issuePrice ?? (item.priceBandMin && item.priceBandMin === item.priceBandMax ? item.priceBandMax : undefined),
-          listingPrice: item.listingPrice,
-          listedDate: mergedDates.listingDate || undefined,
-        });
-
-        if (existingListing) {
-          await db
-            .update(ipoListingResults)
-            .set({
-              issuePrice: mergedListing.issuePrice,
-              listingPrice: mergedListing.listingPrice,
-              listedDate: mergedListing.listedDate,
-            })
-            .where(eq(ipoListingResults.id, existingListing.id));
-        } else {
-          await db.insert(ipoListingResults).values({
-            ipoId: upsertedIpo.id,
-            issuePrice: mergedListing.issuePrice,
-            listingPrice: mergedListing.listingPrice,
-            listedDate: mergedListing.listedDate,
           });
         }
       }
