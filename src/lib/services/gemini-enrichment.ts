@@ -5,12 +5,11 @@ import { eq } from 'drizzle-orm';
 import { issueResearchFields, readIssueResearch, readResearchSummary, type ResearchSource } from '@/lib/data/research-summary';
 import { usageTracker } from '@/lib/ingestion/usage-tracker';
 
-// 2.5 Flash is no longer available to new API projects. GPT-OSS 20B has
-// Groq's currently supported built-in browser_search tool; Compound aliases
-// are mapped to the retired groq/compound model for this account.
-const GEMINI_MODEL = 'gemini-3.5-flash-lite';
+// Verified against the configured Gemini account's live model catalog.
+// Groq's live catalog has no Compound model; GPT-OSS 20B supports browser_search.
+const GEMINI_MODEL = 'gemini-2.5-flash';
 const GROQ_MODEL = 'openai/gpt-oss-20b';
-export const RESEARCH_PIPELINE_VERSION = 'g35fl-lite>oss20b-browser>tavily-v9';
+export const RESEARCH_PIPELINE_VERSION = 'g25flash>oss20b-browser>tavily-v10';
 let groqKeyCooldownUntil = 0;
 
 function nextIstanbulQuotaReset(): Date {

@@ -1,6 +1,6 @@
 import { and, eq, or } from 'drizzle-orm';
 import { db, isDatabaseConfigured } from '@/db';
-import { ipoDates, ipos } from '@/db/schema';
+import { ipoDates, ipos, ingestionLogs } from '@/db/schema';
 import { isCanonicalIpo } from '@/lib/ingestion/canonical';
 import { readResearchSummary } from '@/lib/data/research-summary';
 import { generateGeminiAbout, RESEARCH_PIPELINE_VERSION } from './gemini-enrichment';
@@ -114,6 +114,22 @@ export async function refreshCompanyResearch(options?: { slug?: string }) {
     ofsCrores: company.ofsCrores == null ? null : Number(company.ofsCrores),
     listingExchange: company.listingExchange,
     registrar: company.registrar,
+  });
+
+  const researchSaved = summary.status === 'GENERATED' && Boolean(summary.aiDescription);
+  const httpStatus = summary.error?.match(/HTTP\s+(\d{3})/i)?.[1];
+  await db.insert(ingestionLogs).values({
+    status: researchSaved ? 'RESEARCH_SAVED' : 'RESEARCH_FAILED',
+    recordsProcessed: researchSaved ? 1 : 0,
+    details: {
+      action: 'ipo_research_outcome',
+      slug: company.slug,
+      companyName: company.companyName,
+      result: summary.status,
+      modelVersion: summary.aiModelVersion,
+      ...(httpStatus ? { httpStatus: Number(httpStatus) } : {}),
+      ...(summary.error ? { error: summary.error.slice(0, 500) } : {}),
+    },
   });
 
   switch (summary.status) {
